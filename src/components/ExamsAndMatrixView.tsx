@@ -98,10 +98,19 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
     status: 'open' as ExamStatus,
     selectedQuestionIds: [] as string[],
     matrixRows: [] as MatrixRow[],
+    questionPointsMap: {} as Record<string, number>,
     shuffleQuestions: true,
     shuffleAnswers: true,
     isDemo: false,
   });
+  const [showSelectedOnlyInModal, setShowSelectedOnlyInModal] = useState(false);
+  const [quickPointsByType, setQuickPointsByType] = useState<Record<QuestionType, number>>({
+    multiple_choice: 0.25,
+    true_false: 1.0,
+    short_answer: 0.5,
+    essay: 1.0,
+  });
+  const [pointFeedback, setPointFeedback] = useState<string | null>(null);
 
   // Matrix Mismatch Confirmation Warning
   const [matrixWarning, setMatrixWarning] = useState<string | null>(null);
@@ -316,6 +325,13 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
       examForm.title.trim() ||
       `${examForm.category} Tin học ${examForm.grade} (${selectedTopics.length} chủ đề)`;
 
+    const pickedPointsMap: Record<string, number> = {};
+    pickedQuestionIds.forEach((qId) => {
+      const qObj = questions.find((q) => q.id === qId);
+      const partMatch = parts.find((p) => p.key === qObj?.questionType);
+      pickedPointsMap[qId] = Number(qObj?.points) || partMatch?.defaultPointsPerQ || 0.25;
+    });
+
     setExamForm((prev) => ({
       ...prev,
       title: defaultTitle,
@@ -323,6 +339,10 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
       totalPoints: totalMatrixPts,
       matrixRows: finalizedRows,
       selectedQuestionIds: pickedQuestionIds,
+      questionPointsMap: {
+        ...prev.questionPointsMap,
+        ...pickedPointsMap,
+      },
     }));
 
     if (shortages.length > 0) {
@@ -343,6 +363,10 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
     if (preselectedQuestions.length > 0) {
       const firstGrade = preselectedQuestions[0].grade;
       const sumPts = preselectedQuestions.reduce((acc, q) => acc + (Number(q.points) || 0), 0);
+      const initialPointsMap: Record<string, number> = {};
+      preselectedQuestions.forEach((q) => {
+        initialPointsMap[q.id] = Number(q.points) || 0.25;
+      });
       setEditingExam(null);
       setExamForm({
         code: `DE${firstGrade}-${Date.now().toString().slice(-4)}`,
@@ -368,6 +392,7 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
             percentage: 100,
           },
         ],
+        questionPointsMap: initialPointsMap,
         shuffleQuestions: true,
         shuffleAnswers: true,
         isDemo: false,
@@ -389,7 +414,13 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
   const openNewExamModal = () => {
     setEditingExam(null);
     setMatrixWarning(null);
-    const defaultG10 = questions.filter((q) => q.grade === '10').map((q) => q.id);
+    setShowSelectedOnlyInModal(false);
+    const defaultG10List = questions.filter((q) => q.grade === '10');
+    const defaultG10 = defaultG10List.map((q) => q.id);
+    const initialPointsMap: Record<string, number> = {};
+    defaultG10List.forEach((q) => {
+      initialPointsMap[q.id] = Number(q.points) || 0.25;
+    });
     setExamForm({
       code: `DE10-${Date.now().toString().slice(-4)}`,
       title: '',
@@ -413,6 +444,7 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
           percentage: 100,
         },
       ],
+      questionPointsMap: initialPointsMap,
       shuffleQuestions: true,
       shuffleAnswers: true,
       isDemo: false,
@@ -423,6 +455,12 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
   const openEditExamModal = (ex: Exam) => {
     setEditingExam(ex);
     setMatrixWarning(null);
+    setPointFeedback(null);
+    setShowSelectedOnlyInModal(true);
+    const existingPointsMap: Record<string, number> = {};
+    (ex.questionsSanitized || []).forEach((sq) => {
+      existingPointsMap[sq.id] = Number(sq.points) || 0.25;
+    });
     setExamForm({
       code: ex.code,
       title: ex.title,
@@ -434,6 +472,7 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
       status: ex.status,
       selectedQuestionIds: (ex.questionsSanitized || []).map((q) => q.id),
       matrixRows: ex.matrixRows || [],
+      questionPointsMap: existingPointsMap,
       shuffleQuestions: ex.shuffleQuestions !== false,
       shuffleAnswers: ex.shuffleAnswers !== false,
       isDemo: ex.isDemo,
@@ -441,10 +480,21 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
     setShowExamModal(true);
   };
 
-  // Calculate actual vs matrix stats
-  const selectedQuestionsList = questions.filter((q) =>
-    examForm.selectedQuestionIds.includes(q.id)
-  );
+  const getEffectiveQuestionPoints = (q: Question): number => {
+    const override = examForm.questionPointsMap[q.id];
+    if (override !== undefined && !Number.isNaN(override)) {
+      return Math.max(0, Math.round(override * 100) / 100);
+    }
+    return Math.max(0, Number(q.points) || 0.25);
+  };
+
+  // Calculate actual vs matrix stats (using exam-specific points overrides when present)
+  const selectedQuestionsList = questions
+    .filter((q) => examForm.selectedQuestionIds.includes(q.id))
+    .map((q) => ({
+      ...q,
+      points: getEffectiveQuestionPoints(q),
+    }));
   const actualQuestionCount = selectedQuestionsList.length;
   const actualTotalPoints =
     Math.round(selectedQuestionsList.reduce((acc, q) => acc + (Number(q.points) || 0), 0) * 100) /
@@ -578,13 +628,21 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
     }
 
     const pickedIds = new Set<string>();
+    const pickedPointsMap: Record<string, number> = {};
     const shortages: string[] = [];
 
     examForm.matrixRows.forEach((row, idx) => {
       const candidates = getMatchingQuestionsForRow(row).filter((q) => !pickedIds.has(q.id));
       const shuffled = [...candidates].sort(() => Math.random() - 0.5);
       const selected = shuffled.slice(0, row.questionCount);
-      selected.forEach((q) => pickedIds.add(q.id));
+      const rowUnitPts =
+        row.questionCount > 0 && row.totalPoints > 0
+          ? Math.round((row.totalPoints / row.questionCount) * 100) / 100
+          : 0;
+      selected.forEach((q) => {
+        pickedIds.add(q.id);
+        pickedPointsMap[q.id] = rowUnitPts > 0 ? rowUnitPts : Number(q.points) || 0.25;
+      });
 
       if (selected.length < row.questionCount) {
         shortages.push(
@@ -596,11 +654,20 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
     const newSelectedIds = Array.from(pickedIds);
     const pickedQuestions = questions.filter((q) => newSelectedIds.includes(q.id));
     const sumPoints =
-      Math.round(pickedQuestions.reduce((acc, q) => acc + (Number(q.points) || 0), 0) * 100) / 100;
+      Math.round(
+        pickedQuestions.reduce(
+          (acc, q) => acc + (pickedPointsMap[q.id] ?? (Number(q.points) || 0)),
+          0
+        ) * 100
+      ) / 100;
 
     setExamForm((prev) => ({
       ...prev,
       selectedQuestionIds: newSelectedIds,
+      questionPointsMap: {
+        ...prev.questionPointsMap,
+        ...pickedPointsMap,
+      },
       totalPoints: sumPoints > 0 ? sumPoints : prev.totalPoints,
     }));
 
@@ -670,16 +737,95 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
       return;
     }
     const replacement = candidates[Math.floor(Math.random() * candidates.length)];
+    const preservedPoints = getEffectiveQuestionPoints(oldQ);
     setExamForm((prev) => ({
       ...prev,
       selectedQuestionIds: prev.selectedQuestionIds.map((id) =>
         id === oldQ.id ? replacement.id : id
       ),
+      questionPointsMap: {
+        ...prev.questionPointsMap,
+        [replacement.id]: preservedPoints,
+      },
     }));
     setBanner({
       type: 'success',
-      text: `Đã đổi câu [${oldQ.code}] sang câu [${replacement.code}] cùng mức độ "${replacement.cognitiveLevel}".`,
+      text: `Đã đổi câu [${oldQ.code}] sang câu [${replacement.code}] cùng mức độ "${replacement.cognitiveLevel}" (${preservedPoints} điểm).`,
     });
+  };
+
+  const handleUpdateSingleQuestionPoints = (qId: string, rawVal: number) => {
+    const cleanVal = Number.isNaN(rawVal) ? 0 : Math.max(0, Math.round(rawVal * 100) / 100);
+    setExamForm((prev) => ({
+      ...prev,
+      questionPointsMap: {
+        ...prev.questionPointsMap,
+        [qId]: cleanVal,
+      },
+    }));
+  };
+
+  const handleApplyPointsByType = (qType: QuestionType) => {
+    const targetPts = Math.max(0, Math.round((Number(quickPointsByType[qType]) || 0) * 100) / 100);
+    const matching = selectedQuestionsList.filter((q) => q.questionType === qType);
+    if (matching.length === 0) {
+      setBanner({
+        type: 'error',
+        text: 'Không có câu hỏi nào thuộc dạng này đang được chọn trong đề.',
+      });
+      return;
+    }
+    const nextMap = { ...examForm.questionPointsMap };
+    matching.forEach((q) => {
+      nextMap[q.id] = targetPts;
+    });
+    setExamForm((prev) => ({ ...prev, questionPointsMap: nextMap }));
+    setPointFeedback(`Đã đặt ${targetPts} điểm/câu cho ${matching.length} câu thuộc dạng đã chọn.`);
+  };
+
+  const handleApplyMatrixPointsToSelected = () => {
+    if (examForm.matrixRows.length === 0 || selectedQuestionsList.length === 0) return;
+    const nextMap = { ...examForm.questionPointsMap };
+    let updatedCount = 0;
+
+    selectedQuestionsList.forEach((q) => {
+      const exactRow =
+        examForm.matrixRows.find(
+          (r) =>
+            r.topic.trim().toLowerCase() === q.topic.trim().toLowerCase() &&
+            r.cognitiveLevel === q.cognitiveLevel &&
+            r.questionType === q.questionType
+        ) ||
+        examForm.matrixRows.find(
+          (r) => r.cognitiveLevel === q.cognitiveLevel && r.questionType === q.questionType
+        ) ||
+        examForm.matrixRows.find((r) => r.questionType === q.questionType);
+
+      if (exactRow && exactRow.questionCount > 0 && exactRow.totalPoints > 0) {
+        nextMap[q.id] =
+          Math.round((exactRow.totalPoints / exactRow.questionCount) * 100) / 100;
+        updatedCount += 1;
+      }
+    });
+
+    setExamForm((prev) => ({ ...prev, questionPointsMap: nextMap }));
+    setPointFeedback(
+      `Đã đồng bộ điểm chấm từ Khung Ma trận cho ${updatedCount}/${selectedQuestionsList.length} câu hỏi trong đề.`
+    );
+  };
+
+  const handleDistributeTotalPointsEvenly = () => {
+    const count = selectedQuestionsList.length;
+    if (count === 0) return;
+    const total = Number(examForm.totalPoints) || 10;
+    const basePts = Math.floor((total / count) * 100) / 100;
+    const remainder = Math.round((total - basePts * count) * 100) / 100;
+    const nextMap = { ...examForm.questionPointsMap };
+    selectedQuestionsList.forEach((q, idx) => {
+      nextMap[q.id] = idx === count - 1 ? Math.round((basePts + remainder) * 100) / 100 : basePts;
+    });
+    setExamForm((prev) => ({ ...prev, questionPointsMap: nextMap }));
+    setPointFeedback(`Đã chia đều thang điểm ${total} điểm cho ${count} câu hỏi (~${basePts}đ/câu).`);
   };
 
   const handleSaveExamSubmit = async (forceConfirm = false) => {
@@ -1816,64 +1962,201 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
               </div>
             )}
 
-            {/* Question Selection from Question Bank */}
-            <div className="space-y-2">
+            {/* Question Selection & Per-Question Point Editor */}
+            <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="text-sm font-bold text-[#0D47A1]">
-                  Danh sách câu hỏi đưa vào đề kiểm tra (Đã chọn: {examForm.selectedQuestionIds.length}{' '}
-                  câu — Tổng điểm: {actualTotalPoints} điểm)
+                  Danh sách câu hỏi &amp; Chỉnh điểm chấm trong đề (Đã chọn:{' '}
+                  {examForm.selectedQuestionIds.length} câu — Tổng điểm thực tế:{' '}
+                  <span className="text-[#FF8A00] tabular-nums">{actualTotalPoints} điểm</span>)
                 </h4>
-                <span className="text-xs text-slate-500">
-                  Mẹo: Nhấn &quot;Đổi câu khác&quot; ở câu đã chọn để rút ngẫu nhiên câu tương đương trong Ngân hàng câu hỏi
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {Math.abs(examForm.totalPoints - actualTotalPoints) > 0.01 &&
+                    actualTotalPoints > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExamForm((prev) => ({ ...prev, totalPoints: actualTotalPoints }))
+                        }
+                        className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded text-[11px] font-bold cursor-pointer"
+                      >
+                        Đặt thang điểm đề = {actualTotalPoints}đ
+                      </button>
+                    )}
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-[#17365D] bg-[#F4F8FC] px-2.5 py-1 rounded border border-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showSelectedOnlyInModal}
+                      onChange={(e) => setShowSelectedOnlyInModal(e.target.checked)}
+                    />
+                    <span>Chỉ hiện câu đã chọn ({examForm.selectedQuestionIds.length})</span>
+                  </label>
+                </div>
               </div>
-              <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-200">
-                {questions.map((q) => {
-                  const checked = examForm.selectedQuestionIds.includes(q.id);
-                  return (
-                    <div
-                      key={q.id}
-                      className={`p-3 flex items-start justify-between gap-3 text-xs ${
-                        checked ? 'bg-blue-50/70' : 'bg-white hover:bg-[#F4F8FC]'
-                      }`}
-                    >
-                      <label className="flex items-start gap-3 cursor-pointer flex-1">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => {
-                            setExamForm((prev) => ({
-                              ...prev,
-                              selectedQuestionIds: checked
-                                ? prev.selectedQuestionIds.filter((id) => id !== q.id)
-                                : [...prev.selectedQuestionIds, q.id],
-                            }));
-                          }}
-                          className="mt-0.5"
-                        />
-                        <div className="flex-1">
-                          <div className="font-bold text-[#0D47A1]">
-                            [{q.code}] Khối {q.grade} · {q.topic} ·{' '}
-                            <span className="underline">{q.cognitiveLevel}</span> · {q.questionType} ·{' '}
-                            <span className="text-[#FF8A00]">{q.points} điểm</span>
-                          </div>
-                          <p className="text-slate-700 mt-0.5">{q.content}</p>
-                        </div>
-                      </label>
-                      {checked && (
+
+              {/* Quick Batch Points Editor by Question Type */}
+              {selectedQuestionsList.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#0D47A1]">
+                      Chỉnh nhanh điểm chấm theo dạng câu hỏi hoặc phân bổ tự động:
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {examForm.matrixRows.length > 0 && (
                         <button
                           type="button"
-                          onClick={() => handleSwapSingleQuestion(q)}
-                          className="px-2.5 py-1 bg-white hover:bg-blue-100 text-[#0D47A1] border border-blue-300 rounded text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                          title="Đổi sang câu hỏi khác cùng Khối, cùng Mức độ nhận thức và Dạng câu hỏi trong Ngân hàng"
+                          onClick={handleApplyMatrixPointsToSelected}
+                          className="px-2.5 py-1 bg-white hover:bg-blue-50 text-[#0D47A1] border border-blue-300 rounded text-[11px] font-bold cursor-pointer"
                         >
-                          <RefreshCw className="w-3 h-3" />
-                          <span>Đổi câu khác</span>
+                          Lấy điểm từ Ma trận
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={handleDistributeTotalPointsEvenly}
+                        className="px-2.5 py-1 bg-white hover:bg-blue-50 text-[#0D47A1] border border-blue-300 rounded text-[11px] font-bold cursor-pointer"
+                      >
+                        Chia đều {examForm.totalPoints}đ cho {selectedQuestionsList.length} câu
+                      </button>
                     </div>
-                  );
-                })}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                    {(
+                      [
+                        { key: 'multiple_choice' as QuestionType, label: 'Phần I (TN 4 lựa chọn)' },
+                        { key: 'true_false' as QuestionType, label: 'Phần II (Đúng/Sai 4 ý)' },
+                        { key: 'short_answer' as QuestionType, label: 'Phần III (Trả lời ngắn)' },
+                        { key: 'essay' as QuestionType, label: 'Phần IV (Tự luận)' },
+                      ] as const
+                    ).map((item) => {
+                      const countOfType = selectedQuestionsList.filter(
+                        (q) => q.questionType === item.key
+                      ).length;
+                      return (
+                        <div
+                          key={item.key}
+                          className="flex items-center justify-between gap-1.5 bg-white px-2.5 py-1.5 rounded-lg border border-amber-200 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-bold text-[#17365D] truncate">{item.label}</p>
+                            <p className="text-slate-500">({countOfType} câu)</p>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <input
+                              type="number"
+                              step="0.05"
+                              min={0}
+                              max={10}
+                              value={quickPointsByType[item.key]}
+                              onChange={(e) =>
+                                setQuickPointsByType((prev) => ({
+                                  ...prev,
+                                  [item.key]: Number(e.target.value),
+                                }))
+                              }
+                              className="w-14 px-1.5 py-1 border border-slate-300 rounded text-xs font-bold tabular-nums text-right"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleApplyPointsByType(item.key)}
+                              disabled={countOfType === 0}
+                              className="px-2 py-1 bg-[#FF8A00] hover:bg-[#e67c00] disabled:opacity-40 text-white rounded font-bold cursor-pointer"
+                            >
+                              Áp
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-slate-600">
+                    Lưu ý: Với câu <strong>Đúng/Sai 4 ý</strong>, hệ thống tự động nhân tỷ lệ khi chấm (đúng 1 ý = 10%, 2 ý = 25%, 3 ý = 50%, 4 ý = 100% số điểm bạn đặt cho câu đó).
+                  </p>
+                  {pointFeedback && (
+                    <p className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1">
+                      {pointFeedback}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="max-h-72 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-200">
+                {questions
+                  .filter((q) =>
+                    showSelectedOnlyInModal ? examForm.selectedQuestionIds.includes(q.id) : true
+                  )
+                  .map((q) => {
+                    const checked = examForm.selectedQuestionIds.includes(q.id);
+                    const effectivePts = getEffectiveQuestionPoints(q);
+                    return (
+                      <div
+                        key={q.id}
+                        className={`p-3 flex flex-wrap sm:flex-nowrap items-start justify-between gap-3 text-xs ${
+                          checked ? 'bg-blue-50/70' : 'bg-white hover:bg-[#F4F8FC]'
+                        }`}
+                      >
+                        <label className="flex items-start gap-3 cursor-pointer flex-1 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setExamForm((prev) => ({
+                                ...prev,
+                                selectedQuestionIds: checked
+                                  ? prev.selectedQuestionIds.filter((id) => id !== q.id)
+                                  : [...prev.selectedQuestionIds, q.id],
+                                questionPointsMap:
+                                  !checked && prev.questionPointsMap[q.id] === undefined
+                                    ? {
+                                        ...prev.questionPointsMap,
+                                        [q.id]: Number(q.points) || 0.25,
+                                      }
+                                    : prev.questionPointsMap,
+                              }));
+                            }}
+                            className="mt-0.5"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className="font-bold text-[#0D47A1]">
+                              [{q.code}] Khối {q.grade} · {q.topic} ·{' '}
+                              <span className="underline">{q.cognitiveLevel}</span> · {q.questionType} ·{' '}
+                              <span className="text-[#FF8A00]">{effectivePts} điểm</span>
+                            </div>
+                            <p className="text-slate-700 mt-0.5">{q.content}</p>
+                          </div>
+                        </label>
+                        {checked && (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex items-center gap-1 bg-white px-2 py-1 rounded border border-amber-300">
+                              <span className="text-[11px] font-bold text-slate-600">Điểm:</span>
+                              <input
+                                type="number"
+                                step="0.05"
+                                min={0}
+                                max={10}
+                                value={effectivePts}
+                                onChange={(e) =>
+                                  handleUpdateSingleQuestionPoints(q.id, Number(e.target.value))
+                                }
+                                className="w-16 px-1.5 py-0.5 border border-slate-300 rounded text-xs font-bold text-[#FF8A00] tabular-nums text-right"
+                                aria-label={`Điểm câu ${q.code}`}
+                              />
+                              <span className="text-[11px] font-bold text-slate-500">đ</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleSwapSingleQuestion(q)}
+                              className="px-2.5 py-1 bg-white hover:bg-blue-100 text-[#0D47A1] border border-blue-300 rounded text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              title="Đổi sang câu hỏi khác cùng Khối, cùng Mức độ nhận thức và Dạng câu hỏi trong Ngân hàng"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Đổi câu khác</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
               </div>
             </div>
 
