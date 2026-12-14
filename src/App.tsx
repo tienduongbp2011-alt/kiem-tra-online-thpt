@@ -68,6 +68,11 @@ import {
 } from './components/OtherModulesView';
 import { LoginPortalGate } from './components/LoginPortalGate';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import {
+  consolidateAssignments,
+  isAssignmentForExamAndClass,
+  normalizeAssignClassKey,
+} from './utils/assignmentUtils';
 
 interface NavMenuItem {
   id: MenuTabId;
@@ -162,6 +167,74 @@ export default function App() {
     }
   }, []);
 
+  const persistAssignmentCleanup = useCallback(
+    async (consolidation: ReturnType<typeof consolidateAssignments>) => {
+      const {
+        orphanedAssignments,
+        redundantAssignments,
+        submissionsToMigrate,
+        migratedDraftMapping,
+      } = consolidation;
+
+      // Chuyển bản nháp localStorage (nếu có) từ ID cũ sang ID giữ lại
+      if (migratedDraftMapping.length > 0) {
+        try {
+          for (const { fromAssignmentId, toAssignmentId } of migratedDraftMapping) {
+            const oldPrefix = `thpt_thanh_hoa_draft_${fromAssignmentId}_`;
+            Object.keys(localStorage).forEach((k) => {
+              if (k.startsWith(oldPrefix)) {
+                const suffix = k.slice(oldPrefix.length);
+                const newKey = `thpt_thanh_hoa_draft_${toAssignmentId}_${suffix}`;
+                if (!localStorage.getItem(newKey)) {
+                  const val = localStorage.getItem(k);
+                  if (val) localStorage.setItem(newKey, val);
+                }
+                localStorage.removeItem(k);
+              }
+            });
+          }
+        } catch {
+          // ignore localStorage errors
+        }
+      }
+
+      if (
+        submissionsToMigrate.length === 0 &&
+        orphanedAssignments.length === 0 &&
+        redundantAssignments.length === 0
+      ) {
+        return;
+      }
+
+      const wasMutating = isMutatingRef.current;
+      isMutatingRef.current = true;
+      try {
+        // Phải đồng bộ toàn bộ bài làm của học sinh sang ID giữ lại TRƯỚC khi xóa bản giao trùng lặp
+        if (submissionsToMigrate.length > 0) {
+          await supabaseUpsertBatch(
+            'submissions',
+            submissionsToMigrate.map((s) => ({
+              id: s.id,
+              payload: s as unknown as Record<string, unknown>,
+            }))
+          );
+        }
+        const idsToDelete = [
+          ...orphanedAssignments.map((a) => a.id),
+          ...redundantAssignments.map((a) => a.id),
+        ];
+        if (idsToDelete.length > 0) {
+          await Promise.all(idsToDelete.map((id) => supabaseDeleteDoc('assignments', id)));
+        }
+      } catch {
+        // Non-fatal cleanup error; UI state already consolidated
+      } finally {
+        isMutatingRef.current = wasMutating;
+      }
+    },
+    []
+  );
+
   const refreshLiveProgress = useCallback(async () => {
     if (isMutatingRef.current) return;
     setIsRefreshingProgress(true);
@@ -172,21 +245,16 @@ export default function App() {
         supabaseFetchAll<Submission>('submissions'),
         supabaseFetchAll<Student>('students'),
       ]);
-      const validExamIds = new Set(examsList.map((e) => e.id));
-      const validExamTitles = new Set(examsList.map((e) => (e.title || '').trim().toLowerCase()));
-      const validAssignments = assignmentsList.filter(
-        (asg) =>
-          validExamIds.has(asg.examId) ||
-          (asg.examTitle && validExamTitles.has(asg.examTitle.trim().toLowerCase()))
-      );
+      const consolidation = consolidateAssignments(assignmentsList, submissionsList, examsList);
+      void persistAssignmentCleanup(consolidation);
       setCloudExams(examsList);
-      setCloudAssignments(validAssignments);
-      setCloudSubmissions(submissionsList);
+      setCloudAssignments(consolidation.consolidatedAssignments);
+      setCloudSubmissions(consolidation.updatedSubmissions);
       setCloudStudents(studentsList);
     } finally {
       setIsRefreshingProgress(false);
     }
-  }, []);
+  }, [persistAssignmentCleanup]);
 
   const loadAllDataFromSupabase = useCallback(async () => {
     if (isMutatingRef.current) return;
@@ -238,28 +306,11 @@ export default function App() {
       setSbConnected(status.connected);
       setSbTablesReady(status.tablesReady);
 
-      // Tự động lọc và dọn dẹp các bài giao kiểm tra trực tuyến (assignments) của những đề thi đã bị xóa
+      // Tự động lọc bỏ bài giao của đề đã xóa và hợp nhất bài giao trùng lặp (Đề thi + Lớp)
+      // nhưng vẫn bảo toàn 100% bài làm học sinh
       const validExamIds = new Set(examsList.map((e) => e.id));
-      const validExamTitles = new Set(examsList.map((e) => (e.title || '').trim().toLowerCase()));
-      const validAssignments: Assignment[] = [];
-      const orphanedAssignments: Assignment[] = [];
-
-      for (const asg of assignmentsList) {
-        const hasValidExam =
-          validExamIds.has(asg.examId) ||
-          (asg.examTitle && validExamTitles.has(asg.examTitle.trim().toLowerCase()));
-        if (hasValidExam) {
-          validAssignments.push(asg);
-        } else {
-          orphanedAssignments.push(asg);
-        }
-      }
-
-      if (orphanedAssignments.length > 0) {
-        void Promise.all(
-          orphanedAssignments.map((orphan) => supabaseDeleteDoc('assignments', orphan.id))
-        );
-      }
+      const consolidation = consolidateAssignments(assignmentsList, submissionsList, examsList);
+      void persistAssignmentCleanup(consolidation);
 
       setCloudClasses(classesList);
       setCloudStudents(studentsList);
@@ -273,8 +324,8 @@ export default function App() {
           }))
           .filter((k) => validExamIds.has(k.examId))
       );
-      setCloudAssignments(validAssignments);
-      setCloudSubmissions(submissionsList);
+      setCloudAssignments(consolidation.consolidatedAssignments);
+      setCloudSubmissions(consolidation.updatedSubmissions);
       setCloudPlans(plansList);
       setCloudResources(resourcesList);
       setCloudLogs(logsList.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')));
@@ -718,17 +769,112 @@ export default function App() {
     asgData: Omit<Assignment, 'id' | 'createdAt' | 'updatedAt' | 'ownerId'>
   ) => {
     if (!ensureSupabaseReady()) return;
+    isMutatingRef.current = true;
     const now = new Date().toISOString();
-    const id = `assign_${Date.now()}`;
-    const record: Assignment = {
-      ...asgData,
-      id,
-      ownerId: defaultOwnerId,
-      createdAt: now,
-      updatedAt: now,
-    };
 
     try {
+      // Đọc danh sách bài giao mới nhất từ Supabase (hoặc fallback state) để tránh trùng lặp giữa các tab/lần lưu
+      let latestAssignments = cloudAssignments;
+      let latestSubmissions = cloudSubmissions;
+      try {
+        const [fetchedAsgs, fetchedSubs] = await Promise.all([
+          supabaseFetchAll<Assignment>('assignments'),
+          supabaseFetchAll<Submission>('submissions'),
+        ]);
+        if (fetchedAsgs.length > 0 || cloudAssignments.length === 0) {
+          latestAssignments = fetchedAsgs;
+        }
+        if (fetchedSubs.length > 0 || cloudSubmissions.length === 0) {
+          latestSubmissions = fetchedSubs;
+        }
+      } catch {
+        // Fallback to local state if network hiccup occurs
+      }
+
+      const matchingExisting = latestAssignments
+        .filter((a) =>
+          isAssignmentForExamAndClass(
+            a,
+            asgData.examId,
+            asgData.examTitle,
+            asgData.classId,
+            asgData.className
+          )
+        )
+        .sort((a, b) =>
+          (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
+        );
+
+      const primaryExisting = matchingExisting[0];
+      const duplicateExtras = matchingExisting.slice(1);
+
+      if (primaryExisting) {
+        const updatedRecord: Assignment = {
+          ...asgData,
+          id: primaryExisting.id,
+          ownerId: primaryExisting.ownerId || defaultOwnerId,
+          createdAt: primaryExisting.createdAt || now,
+          updatedAt: now,
+        };
+
+        await supabaseUpsertDoc(
+          'assignments',
+          updatedRecord.id,
+          updatedRecord as unknown as Record<string, unknown>
+        );
+
+        // Nếu trước đây đã lỡ có bản trùng lặp, dời toàn bộ bài làm về bản chính trước khi xóa bản thừa
+        let nextSubmissions = latestSubmissions;
+        if (duplicateExtras.length > 0) {
+          const dupIds = new Set(duplicateExtras.map((d) => d.id));
+          const subsToMigrate: Submission[] = [];
+          nextSubmissions = latestSubmissions.map((s) => {
+            if (!dupIds.has(s.assignmentId)) return s;
+            const migrated: Submission = { ...s, assignmentId: updatedRecord.id };
+            subsToMigrate.push(migrated);
+            return migrated;
+          });
+          if (subsToMigrate.length > 0) {
+            await supabaseUpsertBatch(
+              'submissions',
+              subsToMigrate.map((s) => ({
+                id: s.id,
+                payload: s as unknown as Record<string, unknown>,
+              }))
+            );
+          }
+          await Promise.all(
+            duplicateExtras.map((dup) => supabaseDeleteDoc('assignments', dup.id))
+          );
+          setCloudSubmissions(nextSubmissions);
+        }
+
+        const duplicateIdSet = new Set(duplicateExtras.map((d) => d.id));
+        const nextAssignments = [
+          updatedRecord,
+          ...latestAssignments.filter(
+            (a) => a.id !== updatedRecord.id && !duplicateIdSet.has(a.id)
+          ),
+        ];
+        setCloudAssignments(nextAssignments);
+
+        await recordAudit(
+          'Cập nhật giao bài kiểm tra cho lớp',
+          'Kiểm tra trực tuyến',
+          `${updatedRecord.examTitle} -> ${updatedRecord.className} (Cập nhật bản hiện có, không tạo trùng)`
+        );
+        return;
+      }
+
+      const id = `assign_${Date.now()}_${normalizeAssignClassKey(asgData.classId, asgData.className).replace(/[^a-z0-9]/gi, '')}`;
+      const record: Assignment = {
+        ...asgData,
+        id,
+        ownerId: defaultOwnerId,
+        createdAt: now,
+        updatedAt: now,
+      };
+
       await supabaseUpsertDoc('assignments', id, record as unknown as Record<string, unknown>);
       setCloudAssignments((prev) => [record, ...prev]);
       await recordAudit(
@@ -741,6 +887,8 @@ export default function App() {
         type: 'error',
         text: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      isMutatingRef.current = false;
     }
   };
 

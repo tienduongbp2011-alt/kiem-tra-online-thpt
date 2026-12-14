@@ -42,6 +42,10 @@ import {
   exportExamWithMatrixToWord,
   parseMatrixExcelFile,
 } from '../utils/officeDocumentUtils';
+import {
+  isAssignmentForExamAndClass,
+  normalizeAssignClassKey,
+} from '../utils/assignmentUtils';
 
 interface ExamsAndMatrixViewProps {
   exams: Exam[];
@@ -104,6 +108,7 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
 
   // Assign Exam Modal
   const [assigningExam, setAssigningExam] = useState<Exam | null>(null);
+  const [isAssignSubmitting, setIsAssignSubmitting] = useState(false);
   const [assignForm, setAssignForm] = useState({
     classId: '',
     startTime: '2026-10-23T08:00',
@@ -820,52 +825,97 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
     setBanner({ type: 'success', text: `Đã nhân bản đề kiểm tra "${ex.code}".` });
   };
 
-  const openAssignModal = (ex: Exam) => {
-    const matchingClass = classes.find((c) => c.grade === ex.grade) || classes[0];
-    setAssigningExam(ex);
-    setAssignForm({
-      classId: matchingClass?.id || '',
-      startTime: new Date().toISOString().slice(0, 16),
+  const findAssignmentForExamClass = (ex: Exam, cls?: ClassRoom): Assignment | undefined => {
+    if (!cls) return undefined;
+    return assignments.find((a) =>
+      isAssignmentForExamAndClass(a, ex.id, ex.title, cls.id, cls.name)
+    );
+  };
+
+  const buildAssignFormForClass = (ex: Exam, cls?: ClassRoom) => {
+    const existingAsg = findAssignmentForExamClass(ex, cls);
+    const localNowIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
+      .toISOString()
+      .slice(0, 16);
+    if (existingAsg) {
+      return {
+        classId: cls?.id || existingAsg.classId,
+        startTime: (existingAsg.startTime || localNowIso).slice(0, 16),
+        dueTime: (existingAsg.dueTime || '2026-12-31T23:59').slice(0, 16),
+        durationMinutes: existingAsg.durationMinutes || ex.durationMinutes,
+        maxAttempts: existingAsg.maxAttempts || 2,
+        resultReleaseMode: existingAsg.resultReleaseMode || 'immediate',
+        showAnswersAfterSubmit: existingAsg.showAnswersAfterSubmit !== false,
+        shuffleQuestions:
+          existingAsg.shuffleQuestions !== undefined
+            ? existingAsg.shuffleQuestions !== false
+            : ex.shuffleQuestions !== false,
+        shuffleAnswers:
+          existingAsg.shuffleAnswers !== undefined
+            ? existingAsg.shuffleAnswers !== false
+            : ex.shuffleAnswers !== false,
+      };
+    }
+    return {
+      classId: cls?.id || '',
+      startTime: localNowIso,
       dueTime: '2026-12-31T23:59',
       durationMinutes: ex.durationMinutes,
       maxAttempts: 2,
-      resultReleaseMode: 'immediate',
+      resultReleaseMode: 'immediate' as const,
       showAnswersAfterSubmit: true,
       shuffleQuestions: ex.shuffleQuestions !== false,
       shuffleAnswers: ex.shuffleAnswers !== false,
-    });
+    };
+  };
+
+  const openAssignModal = (ex: Exam) => {
+    const matchingClass =
+      classes.find((c) => Boolean(findAssignmentForExamClass(ex, c))) ||
+      classes.find((c) => c.grade === ex.grade) ||
+      classes[0];
+    setAssigningExam(ex);
+    setAssignForm(buildAssignFormForClass(ex, matchingClass));
   };
 
   const handleAssignSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!assigningExam || !assignForm.classId) return;
+    if (!assigningExam || !assignForm.classId || isAssignSubmitting) return;
     const targetClass = classes.find((c) => c.id === assignForm.classId);
     if (!targetClass) return;
 
-    await onCreateAssignment({
-      examId: assigningExam.id,
-      examTitle: assigningExam.title,
-      examCategory: assigningExam.category,
-      classId: targetClass.id,
-      className: targetClass.name,
-      grade: targetClass.grade,
-      startTime: assignForm.startTime,
-      dueTime: assignForm.dueTime,
-      durationMinutes: Number(assignForm.durationMinutes) || assigningExam.durationMinutes,
-      maxAttempts: Number(assignForm.maxAttempts) || 1,
-      resultReleaseMode: assignForm.resultReleaseMode,
-      showAnswersAfterSubmit: assignForm.showAnswersAfterSubmit,
-      shuffleQuestions: assignForm.shuffleQuestions,
-      shuffleAnswers: assignForm.shuffleAnswers,
-      status: 'open',
-      questionsSnapshot: assigningExam.questionsSanitized || [],
-      isDemo: assigningExam.isDemo,
-    });
-    setAssigningExam(null);
-    setBanner({
-      type: 'success',
-      text: `Đã giao đề "${assigningExam.title}" cho lớp ${targetClass.name} thành công.`,
-    });
+    const alreadyAssigned = Boolean(findAssignmentForExamClass(assigningExam, targetClass));
+    setIsAssignSubmitting(true);
+    try {
+      await onCreateAssignment({
+        examId: assigningExam.id,
+        examTitle: assigningExam.title,
+        examCategory: assigningExam.category,
+        classId: targetClass.id,
+        className: targetClass.name,
+        grade: targetClass.grade,
+        startTime: assignForm.startTime,
+        dueTime: assignForm.dueTime,
+        durationMinutes: Number(assignForm.durationMinutes) || assigningExam.durationMinutes,
+        maxAttempts: Number(assignForm.maxAttempts) || 1,
+        resultReleaseMode: assignForm.resultReleaseMode,
+        showAnswersAfterSubmit: assignForm.showAnswersAfterSubmit,
+        shuffleQuestions: assignForm.shuffleQuestions,
+        shuffleAnswers: assignForm.shuffleAnswers,
+        status: 'open',
+        questionsSnapshot: assigningExam.questionsSanitized || [],
+        isDemo: assigningExam.isDemo,
+      });
+      setAssigningExam(null);
+      setBanner({
+        type: 'success',
+        text: alreadyAssigned
+          ? `Đã cập nhật cấu hình giao đề "${assigningExam.title}" cho lớp ${targetClass.name} (chỉ giữ 1 lượt giao cho lớp).`
+          : `Đã giao đề "${assigningExam.title}" cho lớp ${targetClass.name} thành công.`,
+      });
+    } finally {
+      setIsAssignSubmitting(false);
+    }
   };
 
   return (
@@ -959,7 +1009,21 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
           </div>
         ) : (
           filteredExams.map((ex) => {
-            const assignedClasses = assignments.filter((a) => a.examId === ex.id);
+            const rawLinked = assignments.filter(
+              (a) =>
+                a.examId === ex.id ||
+                (a.examTitle &&
+                  ex.title &&
+                  a.examTitle.trim().toLowerCase() === ex.title.trim().toLowerCase())
+            );
+            const assignedClassMap = new Map<string, Assignment>();
+            for (const asg of rawLinked) {
+              const cKey = normalizeAssignClassKey(asg.classId, asg.className);
+              if (!assignedClassMap.has(cKey)) {
+                assignedClassMap.set(cKey, asg);
+              }
+            }
+            const assignedClasses = Array.from(assignedClassMap.values());
             return (
               <div
                 key={ex.id}
@@ -1859,16 +1923,34 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
                 <select
                   required
                   value={assignForm.classId}
-                  onChange={(e) => setAssignForm({ ...assignForm, classId: e.target.value })}
+                  onChange={(e) => {
+                    const nextClass = classes.find((c) => c.id === e.target.value);
+                    setAssignForm(buildAssignFormForClass(assigningExam, nextClass));
+                  }}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                 >
                   <option value="">-- Chọn lớp học --</option>
-                  {classes.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} (Khối {c.grade})
-                    </option>
-                  ))}
+                  {classes.map((c) => {
+                    const isAlreadyAssigned = Boolean(
+                      findAssignmentForExamClass(assigningExam, c)
+                    );
+                    return (
+                      <option key={c.id} value={c.id}>
+                        {c.name} (Khối {c.grade}){isAlreadyAssigned ? ' — Đã giao' : ''}
+                      </option>
+                    );
+                  })}
                 </select>
+                {(() => {
+                  const selectedCls = classes.find((c) => c.id === assignForm.classId);
+                  const existingAsg = findAssignmentForExamClass(assigningExam, selectedCls);
+                  if (!existingAsg) return null;
+                  return (
+                    <p className="mt-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      Lớp {selectedCls?.name} đã được giao đề này trước đó. Nhấn lưu sẽ cập nhật cấu hình hiện có (không tạo lượt giao trùng lặp).
+                    </p>
+                  );
+                })()}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1987,9 +2069,17 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-[#FF8A00] text-white rounded-lg text-xs font-bold cursor-pointer"
+                  disabled={isAssignSubmitting}
+                  className="px-4 py-2 bg-[#FF8A00] hover:bg-[#e67c00] disabled:opacity-60 text-white rounded-lg text-xs font-bold cursor-pointer"
                 >
-                  Xác nhận Giao bài
+                  {(() => {
+                    const selectedCls = classes.find((c) => c.id === assignForm.classId);
+                    const hasExisting = Boolean(
+                      findAssignmentForExamClass(assigningExam, selectedCls)
+                    );
+                    if (isAssignSubmitting) return 'Đang lưu...';
+                    return hasExisting ? 'Cập nhật Giao bài' : 'Xác nhận Giao bài';
+                  })()}
                 </button>
               </div>
             </form>
