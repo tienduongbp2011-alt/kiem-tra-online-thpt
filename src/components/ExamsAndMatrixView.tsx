@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Wand2,
   Shuffle,
+  Activity,
 } from 'lucide-react';
 import {
   Assignment,
@@ -59,6 +60,7 @@ interface ExamsAndMatrixViewProps {
   onCreateAssignment: (
     asg: Omit<Assignment, 'id' | 'createdAt' | 'updatedAt' | 'ownerId'>
   ) => Promise<void>;
+  onMonitorExamProgress?: (assignmentId?: string) => void;
 }
 
 export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
@@ -72,6 +74,7 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
   onSaveExam,
   onDeleteExam,
   onCreateAssignment,
+  onMonitorExamProgress,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
@@ -1021,9 +1024,21 @@ export const ExamsAndMatrixView: React.FC<ExamsAndMatrixViewProps> = ({
                   </div>
 
                   {assignedClasses.length > 0 && (
-                    <p className="text-xs text-[#168BFA] font-semibold">
-                      Đã giao cho: {assignedClasses.map((a) => a.className).join(', ')}
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <p className="text-xs text-[#168BFA] font-semibold">
+                        Đã giao cho: {assignedClasses.map((a) => a.className).join(', ')}
+                      </p>
+                      {onMonitorExamProgress && (
+                        <button
+                          type="button"
+                          onClick={() => onMonitorExamProgress(assignedClasses[0].id)}
+                          className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-[#0D47A1] border border-blue-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Activity className="w-3 h-3 text-[#168BFA]" />
+                          <span>Theo dõi tiến độ thi</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
 

@@ -16,6 +16,8 @@ import {
   GraduationCap,
   Shuffle,
   RefreshCw,
+  Activity,
+  Eye,
 } from 'lucide-react';
 import {
   Assignment,
@@ -28,6 +30,7 @@ import {
   buildShuffledQuestionsForAttempt,
   gradeObjectiveSubmission,
 } from '../data/demoSeedData';
+import { LiveExamMonitor } from './LiveExamMonitor';
 
 function extractClassCode(str: string): string {
   const m = String(str || '')
@@ -51,7 +54,10 @@ interface StudentExamPortalProps {
   activeStudentId: string;
   isTeacherOrAdmin: boolean;
   isLoadingStudents?: boolean;
+  initialMonitorAssignmentId?: string;
+  isRefreshingProgress?: boolean;
   onRefreshStudents?: () => Promise<void> | void;
+  onRefreshProgress?: () => Promise<void> | void;
   onSelectActiveStudent: (studentId: string) => void;
   onSaveOrSubmitAttempt: (
     sub: Omit<Submission, 'id' | 'createdAt' | 'updatedAt' | 'ownerId'>,
@@ -77,10 +83,23 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   activeStudentId,
   isTeacherOrAdmin,
   isLoadingStudents = false,
+  initialMonitorAssignmentId,
+  isRefreshingProgress = false,
   onRefreshStudents,
+  onRefreshProgress,
   onSelectActiveStudent,
   onSaveOrSubmitAttempt,
 }) => {
+  const [teacherPortalTab, setTeacherPortalTab] = useState<'monitor' | 'student_preview'>(
+    'monitor'
+  );
+
+  useEffect(() => {
+    if (isTeacherOrAdmin && initialMonitorAssignmentId) {
+      setTeacherPortalTab('monitor');
+    }
+  }, [isTeacherOrAdmin, initialMonitorAssignmentId]);
+
   const activeValidStudents = students.filter((st) => {
     if (st.accountStatus === 'suspended') return false;
     const nameLow = String(st.fullName || '').trim().toLowerCase();
@@ -312,6 +331,52 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
     remainingSeconds,
   ]);
 
+  // Debounced live progress sync to Supabase while student is taking an exam so teacher monitor stays real-time
+  useEffect(() => {
+    if (!activeAssignment || !currentStudent || !activeSubmissionId || remainingSeconds <= 0) {
+      return;
+    }
+    const answered = Object.values(answersMap).some((v) => String(v || '').trim() !== '');
+    if (!answered) return;
+
+    const timer = setTimeout(() => {
+      void onSaveOrSubmitAttempt(
+        {
+          assignmentId: activeAssignment.id,
+          examId: activeAssignment.examId,
+          examTitle: activeAssignment.examTitle,
+          studentId: currentStudent.id,
+          studentCode: currentStudent.studentCode,
+          studentName: currentStudent.fullName,
+          studentUid: currentStudent.studentUid || 'student',
+          classId: currentStudent.classId,
+          className: currentStudent.className,
+          grade: currentStudent.grade,
+          attemptNumber: 1,
+          startedAt: startedAtIso,
+          status: 'Đang làm bài',
+          gradingStatus: 'pending',
+          answersMap,
+          objectiveScore: 0,
+          essayScore: 0,
+          totalScore: 0,
+          isDemo: currentStudent.isDemo,
+        },
+        activeSubmissionId
+      );
+    }, 2500);
+
+    return () => clearTimeout(timer);
+  }, [
+    answersMap,
+    activeAssignment,
+    currentStudent,
+    activeSubmissionId,
+    startedAtIso,
+    remainingSeconds,
+    onSaveOrSubmitAttempt,
+  ]);
+
   const handleStartExam = async (asg: Assignment) => {
     if (!currentStudent) return;
 
@@ -445,24 +510,87 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
+  // Teacher Mode: Live Exam Monitoring Dashboard by default (with quick toggle to preview Student Portal)
+  if (isTeacherOrAdmin && teacherPortalTab === 'monitor' && !activeAssignment) {
+    return (
+      <div className="space-y-4 sm:space-y-5">
+        <div className="bg-white rounded-xl p-4 sm:p-5 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg sm:text-xl font-bold text-[#0D47A1] flex items-center gap-2">
+              <Activity className="w-5 h-5 text-[#168BFA]" />
+              <span>Phân hệ 5: Kiểm tra trực tuyến — Theo dõi tiến độ học sinh đang thi</span>
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-600 mt-0.5">
+              Giám sát trực tiếp sĩ số lớp đã giao đề, học sinh đang vào làm bài, số câu đã trả lời và kết quả nộp bài
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 bg-[#F4F8FC] p-1 rounded-xl border border-slate-200 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTeacherPortalTab('monitor')}
+              className="px-3 py-2 rounded-lg text-xs font-bold bg-[#0D47A1] text-white flex items-center gap-1.5 cursor-pointer"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Theo dõi tiến độ thi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTeacherPortalTab('student_preview')}
+              className="px-3 py-2 rounded-lg text-xs font-bold text-[#17365D] hover:bg-blue-50 flex items-center gap-1.5 cursor-pointer"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Xem giao diện HS</span>
+            </button>
+          </div>
+        </div>
+
+        <LiveExamMonitor
+          assignments={assignments}
+          students={students}
+          submissions={submissions}
+          initialAssignmentId={initialMonitorAssignmentId}
+          onRefreshProgress={onRefreshProgress}
+          isRefreshing={isRefreshingProgress}
+        />
+      </div>
+    );
+  }
+
   if (!currentStudent && !showStudentLoginModal) {
     return (
-      <div className="bg-white rounded-xl p-10 text-center border border-slate-200 space-y-3">
-        {isLoadingStudents ? (
-          <div className="flex items-center justify-center gap-2 text-[#0D47A1] font-bold">
-            <RefreshCw className="w-4 h-4 animate-spin" />
-            <span>Đang tải danh sách học sinh...</span>
+      <div className="space-y-4">
+        {isTeacherOrAdmin && (
+          <div className="bg-white rounded-xl p-3.5 border border-slate-200 flex items-center justify-between">
+            <span className="text-xs font-bold text-[#0D47A1]">
+              Đang xem trước Giao diện Học sinh
+            </span>
+            <button
+              type="button"
+              onClick={() => setTeacherPortalTab('monitor')}
+              className="px-3 py-1.5 rounded-lg bg-[#0D47A1] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Quay lại Theo dõi tiến độ thi</span>
+            </button>
           </div>
-        ) : (
-          <>
-            <p className="text-base font-bold text-[#0D47A1]">
-              Chưa có hồ sơ học sinh trong hệ thống
-            </p>
-            <p className="text-xs text-slate-500">
-              Vui lòng thêm học sinh tại Phân hệ Lớp học và Học sinh trước khi vào cổng kiểm tra.
-            </p>
-          </>
         )}
+        <div className="bg-white rounded-xl p-10 text-center border border-slate-200 space-y-3">
+          {isLoadingStudents ? (
+            <div className="flex items-center justify-center gap-2 text-[#0D47A1] font-bold">
+              <RefreshCw className="w-4 h-4 animate-spin" />
+              <span>Đang tải danh sách học sinh...</span>
+            </div>
+          ) : (
+            <>
+              <p className="text-base font-bold text-[#0D47A1]">
+                Chưa có hồ sơ học sinh trong hệ thống
+              </p>
+              <p className="text-xs text-slate-500">
+                Vui lòng thêm học sinh tại Phân hệ Lớp học và Học sinh trước khi vào cổng kiểm tra.
+              </p>
+            </>
+          )}
+        </div>
       </div>
     );
   }
@@ -947,7 +1075,23 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   if (!currentStudent || showStudentLoginModal) {
     const previewChosenStudent = activeValidStudents.find((s) => s.id === loginSelectedStudentId);
     return (
-      <div className="max-w-2xl mx-auto my-2 sm:my-6 bg-white rounded-2xl border-2 border-[#168BFA] shadow-md overflow-hidden">
+      <div className="space-y-4">
+        {isTeacherOrAdmin && (
+          <div className="bg-white rounded-xl p-3.5 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-[#0D47A1]">
+              Đang xem trước Giao diện Đăng nhập Học sinh
+            </span>
+            <button
+              type="button"
+              onClick={() => setTeacherPortalTab('monitor')}
+              className="px-3 py-1.5 rounded-lg bg-[#0D47A1] hover:bg-[#168BFA] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Quay lại Theo dõi tiến độ thi</span>
+            </button>
+          </div>
+        )}
+        <div className="max-w-2xl mx-auto my-2 sm:my-6 bg-white rounded-2xl border-2 border-[#168BFA] shadow-md overflow-hidden">
         <div className="bg-gradient-to-r from-[#0D47A1] to-[#168BFA] text-white px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between">
           <div className="flex items-center gap-2.5 sm:gap-3">
             <div className="p-2 sm:p-2.5 rounded-xl bg-white/15 shrink-0">
@@ -1164,6 +1308,7 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
             <span>XÁC NHẬN ĐĂNG NHẬP & VÀO PHÒNG THI</span>
           </button>
         </form>
+        </div>
       </div>
     );
   }
@@ -1204,6 +1349,16 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isTeacherOrAdmin && (
+            <button
+              type="button"
+              onClick={() => setTeacherPortalTab('monitor')}
+              className="w-full sm:w-auto justify-center px-3.5 py-2.5 rounded-xl bg-[#0D47A1] hover:bg-[#168BFA] text-white text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Theo dõi tiến độ thi</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

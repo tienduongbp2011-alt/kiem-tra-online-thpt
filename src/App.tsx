@@ -81,7 +81,7 @@ const MENU_ITEMS: NavMenuItem[] = [
   { id: 'classes_students', label: '2. Lớp học và học sinh', icon: Users, teacherOnly: true },
   { id: 'question_bank', label: '3. Ngân hàng câu hỏi', icon: Database, teacherOnly: true },
   { id: 'exams', label: '4. Đề kiểm tra', icon: FileText, teacherOnly: true },
-  { id: 'student_portal', label: '5. Kiểm tra trực tuyến (HS)', icon: PlayCircle },
+  { id: 'student_portal', label: '5. Kiểm tra trực tuyến', icon: PlayCircle },
   { id: 'submissions', label: '6. Bài làm học sinh', icon: ClipboardCheck, teacherOnly: true },
   { id: 'reports', label: '7. Báo cáo kết quả', icon: BarChart3, teacherOnly: true },
   { id: 'learning_plans', label: '8. Kế hoạch ôn tập', icon: CalendarCheck },
@@ -139,6 +139,8 @@ export default function App() {
 
   const [preselectedQuestionsForExam, setPreselectedQuestionsForExam] = useState<Question[]>([]);
   const [activeStudentIdForPortal, setActiveStudentIdForPortal] = useState<string>('');
+  const [monitorAssignmentId, setMonitorAssignmentId] = useState<string>('');
+  const [isRefreshingProgress, setIsRefreshingProgress] = useState<boolean>(false);
   const [appAlert, setAppAlert] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
   const isMutatingRef = useRef<boolean>(false);
   const hasStudentsRef = useRef<boolean>(false);
@@ -157,6 +159,32 @@ export default function App() {
       setCloudStudents(studentsList);
     } finally {
       setStudentsLoading(false);
+    }
+  }, []);
+
+  const refreshLiveProgress = useCallback(async () => {
+    if (isMutatingRef.current) return;
+    setIsRefreshingProgress(true);
+    try {
+      const [examsList, assignmentsList, submissionsList, studentsList] = await Promise.all([
+        supabaseFetchAll<Exam>('exams'),
+        supabaseFetchAll<Assignment>('assignments'),
+        supabaseFetchAll<Submission>('submissions'),
+        supabaseFetchAll<Student>('students'),
+      ]);
+      const validExamIds = new Set(examsList.map((e) => e.id));
+      const validExamTitles = new Set(examsList.map((e) => (e.title || '').trim().toLowerCase()));
+      const validAssignments = assignmentsList.filter(
+        (asg) =>
+          validExamIds.has(asg.examId) ||
+          (asg.examTitle && validExamTitles.has(asg.examTitle.trim().toLowerCase()))
+      );
+      setCloudExams(examsList);
+      setCloudAssignments(validAssignments);
+      setCloudSubmissions(submissionsList);
+      setCloudStudents(studentsList);
+    } finally {
+      setIsRefreshingProgress(false);
     }
   }, []);
 
@@ -291,6 +319,8 @@ export default function App() {
           if (!isMutatingRef.current) {
             if (payload.table === 'students' || payload.table === 'classes') {
               void refreshStudentsList();
+            } else if (payload.table === 'submissions' || payload.table === 'assignments') {
+              void refreshLiveProgress();
             } else {
               void loadAllDataFromSupabase();
             }
@@ -303,7 +333,7 @@ export default function App() {
       if (reloadTimer) clearTimeout(reloadTimer);
       supabase.removeChannel(channel);
     };
-  }, [loadAllDataFromSupabase, refreshStudentsList]);
+  }, [loadAllDataFromSupabase, refreshStudentsList, refreshLiveProgress]);
 
   const activeClasses = cloudClasses;
   const activeStudents = cloudStudents;
@@ -1318,6 +1348,10 @@ export default function App() {
               onSaveExam={handleSaveExam}
               onDeleteExam={handleDeleteExam}
               onCreateAssignment={handleCreateAssignment}
+              onMonitorExamProgress={(assignmentId) => {
+                if (assignmentId) setMonitorAssignmentId(assignmentId);
+                setActiveTab('student_portal');
+              }}
             />
           )}
 
@@ -1330,7 +1364,10 @@ export default function App() {
               activeStudentId={activeStudentIdForPortal || activeStudents[0]?.id || ''}
               isTeacherOrAdmin={isTeacherOrAdmin}
               isLoadingStudents={studentsLoading}
+              initialMonitorAssignmentId={monitorAssignmentId}
+              isRefreshingProgress={isRefreshingProgress}
               onRefreshStudents={refreshStudentsList}
+              onRefreshProgress={refreshLiveProgress}
               onSelectActiveStudent={setActiveStudentIdForPortal}
               onSaveOrSubmitAttempt={handleSaveOrSubmitAttempt}
             />
