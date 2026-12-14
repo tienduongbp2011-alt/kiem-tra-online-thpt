@@ -341,7 +341,13 @@ export const ClassesAndStudentsView: React.FC<ClassesAndStudentsViewProps> = ({
       setCsvValidationResults([]);
       return;
     }
-    const startIdx = lines[0].toLowerCase().includes('mahocsinh') ? 1 : 0;
+    const firstRowLow = lines[0].toLowerCase();
+    const isHeaderRow =
+      firstRowLow.includes('mahocsinh') ||
+      firstRowLow.includes('mã học sinh') ||
+      firstRowLow.includes('hovaten') ||
+      firstRowLow.includes('họ và tên');
+    const startIdx = isHeaderRow ? 1 : 0;
     const results: CsvValidationRow[] = [];
     // Vì hệ thống sẽ xóa danh sách học sinh cũ mỗi lần nhập từ Excel,
     // chỉ kiểm tra trùng Mã HS ngay bên trong tệp Excel đang tải lên.

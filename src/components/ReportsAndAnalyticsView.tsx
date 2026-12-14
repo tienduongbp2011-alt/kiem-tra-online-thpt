@@ -29,6 +29,7 @@ import {
   Submission,
 } from '../types';
 import { exportToCsv } from '../data/demoSeedData';
+import { exportToExcel } from '../utils/officeDocumentUtils';
 
 interface ReportsAndAnalyticsViewProps {
   classes: ClassRoom[];

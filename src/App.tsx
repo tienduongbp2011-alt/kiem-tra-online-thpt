@@ -32,6 +32,7 @@ import {
   checkSupabaseStatus,
   supabaseFetchAll,
   supabaseUpsertDoc,
+  supabaseUpsertBatch,
   supabaseDeleteDoc,
   supabaseDeleteAll,
 } from './supabaseClient';
@@ -102,6 +103,7 @@ export default function App() {
   const [sbConnected, setSbConnected] = useState<boolean>(false);
   const [sbTablesReady, setSbTablesReady] = useState<boolean>(false);
   const [sbChecking, setSbChecking] = useState<boolean>(true);
+  const [studentsLoading, setStudentsLoading] = useState<boolean>(true);
   const [sbStatusMsg, setSbStatusMsg] = useState<string>('Đang kết nối tới cơ sở dữ liệu Supabase...');
   const [showSqlModal, setShowSqlModal] = useState<boolean>(false);
   const [copiedSql, setCopiedSql] = useState<boolean>(false);
@@ -139,16 +141,46 @@ export default function App() {
   const [activeStudentIdForPortal, setActiveStudentIdForPortal] = useState<string>('');
   const [appAlert, setAppAlert] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
   const isMutatingRef = useRef<boolean>(false);
+  const hasStudentsRef = useRef<boolean>(false);
+  useEffect(() => {
+    hasStudentsRef.current = cloudStudents.length > 0;
+  }, [cloudStudents.length]);
+
+  const refreshStudentsList = useCallback(async () => {
+    setStudentsLoading(true);
+    try {
+      const [classesList, studentsList] = await Promise.all([
+        supabaseFetchAll<ClassRoom>('classes'),
+        supabaseFetchAll<Student>('students'),
+      ]);
+      setCloudClasses(classesList);
+      setCloudStudents(studentsList);
+    } finally {
+      setStudentsLoading(false);
+    }
+  }, []);
 
   const loadAllDataFromSupabase = useCallback(async () => {
     if (isMutatingRef.current) return;
     setSbChecking(true);
-    const status = await checkSupabaseStatus();
-    setSbConnected(status.connected);
-    setSbTablesReady(status.tablesReady);
+    if (!hasStudentsRef.current) {
+      setStudentsLoading(true);
+    }
+
+    // Tải ưu tiên Danh sách Lớp và Học sinh ngay lập tức để cửa sổ đăng nhập hiển thị tức thì
+    const priorityClassesPromise = supabaseFetchAll<ClassRoom>('classes').then((list) => {
+      setCloudClasses(list);
+      return list;
+    });
+    const priorityStudentsPromise = supabaseFetchAll<Student>('students').then((list) => {
+      setCloudStudents(list);
+      setStudentsLoading(false);
+      return list;
+    });
 
     try {
       const [
+        status,
         classesList,
         studentsList,
         questionsList,
@@ -161,8 +193,9 @@ export default function App() {
         logsList,
         settingsList,
       ] = await Promise.all([
-        supabaseFetchAll<ClassRoom>('classes'),
-        supabaseFetchAll<Student>('students'),
+        checkSupabaseStatus(),
+        priorityClassesPromise,
+        priorityStudentsPromise,
         supabaseFetchAll<Question>('question_bank'),
         supabaseFetchAll<Exam>('exams'),
         supabaseFetchAll<ExamAnswerKey>('exam_answer_keys'),
@@ -173,6 +206,9 @@ export default function App() {
         supabaseFetchAll<AuditLogItem>('audit_logs'),
         supabaseFetchAll<SystemSetting>('system_settings'),
       ]);
+
+      setSbConnected(status.connected);
+      setSbTablesReady(status.tablesReady);
 
       // Tự động lọc và dọn dẹp các bài giao kiểm tra trực tuyến (assignments) của những đề thi đã bị xóa
       const validExamIds = new Set(examsList.map((e) => e.id));
@@ -234,6 +270,7 @@ export default function App() {
         text: `Lỗi tải dữ liệu từ Supabase: ${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
+      setStudentsLoading(false);
       setSbChecking(false);
     }
   }, []);
@@ -241,20 +278,32 @@ export default function App() {
   useEffect(() => {
     loadAllDataFromSupabase();
 
-    // Subscribe to Supabase Realtime changes on public schema
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    // Subscribe to Supabase Realtime changes on public schema (skip audit_logs to avoid noisy reloads)
     const channel = supabase
       .channel('tinhoc_thpt_thanhhoa_changes')
-      .on('postgres_changes', { event: '*', schema: 'public' }, () => {
-        if (!isMutatingRef.current) {
-          loadAllDataFromSupabase();
+      .on('postgres_changes', { event: '*', schema: 'public' }, (payload) => {
+        if (payload.table === 'audit_logs' || isMutatingRef.current) {
+          return;
         }
+        if (reloadTimer) clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(() => {
+          if (!isMutatingRef.current) {
+            if (payload.table === 'students' || payload.table === 'classes') {
+              void refreshStudentsList();
+            } else {
+              void loadAllDataFromSupabase();
+            }
+          }
+        }, 400);
       })
       .subscribe();
 
     return () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
       supabase.removeChannel(channel);
     };
-  }, [loadAllDataFromSupabase]);
+  }, [loadAllDataFromSupabase, refreshStudentsList]);
 
   const activeClasses = cloudClasses;
   const activeStudents = cloudStudents;
@@ -413,14 +462,12 @@ export default function App() {
       setCloudStudents([]);
       await supabaseDeleteAll('students');
 
-      // 2. Thêm danh sách học sinh mới từ tệp Excel
+      // 2. Thêm danh sách học sinh mới từ tệp Excel theo lô (batch) để đồng bộ tức thì và đầy đủ
       const batchTimestamp = Date.now();
-      const inserted: Student[] = [];
-      for (let i = 0; i < validStudents.length; i++) {
-        const st = validStudents[i];
+      const inserted: Student[] = validStudents.map((st, i) => {
         const now = new Date(batchTimestamp + i).toISOString();
         const id = `hs_${batchTimestamp}_${i}`;
-        const record: Student = {
+        return {
           ...st,
           id,
           studentUid: defaultOwnerId,
@@ -428,9 +475,15 @@ export default function App() {
           createdAt: now,
           updatedAt: now,
         };
-        await supabaseUpsertDoc('students', id, record as unknown as Record<string, unknown>);
-        inserted.push(record);
-      }
+      });
+
+      await supabaseUpsertBatch(
+        'students',
+        inserted.map((record) => ({
+          id: record.id,
+          payload: record as unknown as Record<string, unknown>,
+        }))
+      );
 
       setCloudStudents(inserted);
       setActiveStudentIdForPortal(inserted[0]?.id || '');
@@ -900,6 +953,8 @@ export default function App() {
       <LoginPortalGate
         classes={activeClasses}
         students={activeStudents}
+        isLoadingStudents={studentsLoading}
+        onRefreshStudents={refreshStudentsList}
         onStudentLoginSuccess={(student) => {
           setRoleViewMode('student');
           setActiveStudentIdForPortal(student.id);
@@ -1274,6 +1329,8 @@ export default function App() {
               answerKeys={activeAnswerKeys}
               activeStudentId={activeStudentIdForPortal || activeStudents[0]?.id || ''}
               isTeacherOrAdmin={isTeacherOrAdmin}
+              isLoadingStudents={studentsLoading}
+              onRefreshStudents={refreshStudentsList}
               onSelectActiveStudent={setActiveStudentIdForPortal}
               onSaveOrSubmitAttempt={handleSaveOrSubmitAttempt}
             />

@@ -15,6 +15,7 @@ import {
   Search,
   GraduationCap,
   Shuffle,
+  RefreshCw,
 } from 'lucide-react';
 import {
   Assignment,
@@ -49,6 +50,8 @@ interface StudentExamPortalProps {
   answerKeys: ExamAnswerKey[];
   activeStudentId: string;
   isTeacherOrAdmin: boolean;
+  isLoadingStudents?: boolean;
+  onRefreshStudents?: () => Promise<void> | void;
   onSelectActiveStudent: (studentId: string) => void;
   onSaveOrSubmitAttempt: (
     sub: Omit<Submission, 'id' | 'createdAt' | 'updatedAt' | 'ownerId'>,
@@ -73,10 +76,24 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   answerKeys,
   activeStudentId,
   isTeacherOrAdmin,
+  isLoadingStudents = false,
+  onRefreshStudents,
   onSelectActiveStudent,
   onSaveOrSubmitAttempt,
 }) => {
-  const currentStudent = students.find((s) => s.id === activeStudentId) || null;
+  const activeValidStudents = students.filter((st) => {
+    if (st.accountStatus === 'suspended') return false;
+    const nameLow = String(st.fullName || '').trim().toLowerCase();
+    const codeLow = String(st.studentCode || '').trim().toLowerCase();
+    if (
+      (nameLow === 'họ và tên' || nameLow === 'hovaten') &&
+      (codeLow === 'mã học sinh' || codeLow === 'mahocsinh')
+    ) {
+      return false;
+    }
+    return Boolean(nameLow);
+  });
+  const currentStudent = activeValidStudents.find((s) => s.id === activeStudentId) || null;
 
   // Student Login Window State inside Portal
   const [loginSelectedStudentId, setLoginSelectedStudentId] = useState<string>(activeStudentId || '');
@@ -428,21 +445,30 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
-  if (!currentStudent) {
+  if (!currentStudent && !showStudentLoginModal) {
     return (
-      <div className="bg-white rounded-xl p-10 text-center border border-slate-200">
-        <p className="text-base font-bold text-[#0D47A1]">
-          Chưa có hồ sơ học sinh trong hệ thống
-        </p>
-        <p className="text-xs text-slate-500 mt-1">
-          Vui lòng thêm học sinh tại Phân hệ Lớp học và Học sinh trước khi vào cổng kiểm tra.
-        </p>
+      <div className="bg-white rounded-xl p-10 text-center border border-slate-200 space-y-3">
+        {isLoadingStudents ? (
+          <div className="flex items-center justify-center gap-2 text-[#0D47A1] font-bold">
+            <RefreshCw className="w-4 h-4 animate-spin" />
+            <span>Đang tải danh sách học sinh...</span>
+          </div>
+        ) : (
+          <>
+            <p className="text-base font-bold text-[#0D47A1]">
+              Chưa có hồ sơ học sinh trong hệ thống
+            </p>
+            <p className="text-xs text-slate-500">
+              Vui lòng thêm học sinh tại Phân hệ Lớp học và Học sinh trước khi vào cổng kiểm tra.
+            </p>
+          </>
+        )}
       </div>
     );
   }
 
   // If currently taking an exam
-  if (activeAssignment) {
+  if (activeAssignment && currentStudent) {
     const questions =
       activeQuestions.length > 0
         ? activeQuestions
@@ -873,7 +899,7 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   const handlePortalStudentLogin = (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
-    const targetSt = students.find((s) => s.id === loginSelectedStudentId);
+    const targetSt = activeValidStudents.find((s) => s.id === loginSelectedStudentId);
     if (!targetSt) {
       setLoginError('Vui lòng chọn đúng tên học sinh trong danh sách.');
       return;
@@ -903,10 +929,10 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   };
 
   const distinctStudentClasses = Array.from(
-    new Set(students.map((s) => String(s.className || '').trim()).filter(Boolean))
-  );
+    new Set(activeValidStudents.map((s) => String(s.className || '').trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b, 'vi'));
 
-  const filteredLoginStudents = students.filter((st) => {
+  const filteredLoginStudents = activeValidStudents.filter((st) => {
     const matchCls =
       loginClassFilter === 'ALL' || String(st.className || '').trim() === loginClassFilter;
     const q = loginSearchQuery.trim().toLowerCase();
@@ -919,7 +945,7 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
 
   // If no student is authenticated or user clicked "Đổi học sinh", render the Student Login Window
   if (!currentStudent || showStudentLoginModal) {
-    const previewChosenStudent = students.find((s) => s.id === loginSelectedStudentId);
+    const previewChosenStudent = activeValidStudents.find((s) => s.id === loginSelectedStudentId);
     return (
       <div className="max-w-2xl mx-auto my-2 sm:my-6 bg-white rounded-2xl border-2 border-[#168BFA] shadow-md overflow-hidden">
         <div className="bg-gradient-to-r from-[#0D47A1] to-[#168BFA] text-white px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between">
@@ -968,10 +994,10 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
                 }}
                 className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-[#17365D]"
               >
-                <option value="ALL">Tất cả các lớp ({students.length} HS)</option>
+                <option value="ALL">Tất cả các lớp ({activeValidStudents.length} HS)</option>
                 {distinctStudentClasses.map((cls) => (
                   <option key={cls} value={cls}>
-                    Lớp {cls}
+                    {/^lớp\s+/i.test(cls) ? cls : `Lớp ${cls}`}
                   </option>
                 ))}
               </select>
@@ -994,54 +1020,109 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
           </div>
 
           <div>
-            <label className="block text-sm font-bold text-[#0D47A1] mb-1.5">
-              Bước 1: Chọn đúng tên học sinh trong danh sách (*):
-            </label>
-            <select
-              value={loginSelectedStudentId}
-              onChange={(e) => {
-                setLoginSelectedStudentId(e.target.value);
-                setLoginError('');
-              }}
-              className="w-full px-3.5 py-3 bg-white border-2 border-[#168BFA] rounded-xl text-sm sm:text-base font-bold text-[#0D47A1]"
-            >
-              <option value="">
-                -- Chọn họ và tên học sinh ({filteredLoginStudents.length} học sinh) --
-              </option>
-              {filteredLoginStudents.map((st, idx) => (
-                <option key={st.id} value={st.id}>
-                  {idx + 1}. {st.fullName} — Lớp {st.className} (Mã HS: {st.studentCode})
-                </option>
-              ))}
-            </select>
-
-            <div className="mt-2.5 border border-slate-200 rounded-xl overflow-hidden max-h-48 overflow-y-auto divide-y divide-slate-100">
-              {filteredLoginStudents.map((st, idx) => {
-                const isSelected = st.id === loginSelectedStudentId;
-                return (
-                  <button
-                    key={st.id}
-                    type="button"
-                    onClick={() => {
-                      setLoginSelectedStudentId(st.id);
-                      setLoginError('');
-                    }}
-                    className={`w-full px-3.5 py-2.5 text-left text-xs sm:text-sm flex items-center justify-between cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#0D47A1] text-white font-bold'
-                        : 'hover:bg-blue-50 text-[#17365D]'
-                    }`}
-                  >
-                    <span className="truncate pr-2">
-                      {idx + 1}. <strong>{st.fullName}</strong>
-                    </span>
-                    <span className="shrink-0 text-[11px] sm:text-xs">
-                      {st.className} · {st.studentCode}
-                    </span>
-                  </button>
-                );
-              })}
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <label className="block text-sm font-bold text-[#0D47A1]">
+                Bước 1: Chọn đúng tên học sinh trong danh sách (*):
+              </label>
+              {onRefreshStudents && (
+                <button
+                  type="button"
+                  onClick={() => void onRefreshStudents()}
+                  disabled={isLoadingStudents}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F4F8FC] hover:bg-blue-50 border border-slate-200 text-[11px] font-bold text-[#0D47A1] cursor-pointer shrink-0 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isLoadingStudents ? 'animate-spin' : ''}`} />
+                  <span>{isLoadingStudents ? 'Đang tải...' : 'Tải lại'}</span>
+                </button>
+              )}
             </div>
+
+            {isLoadingStudents && activeValidStudents.length === 0 ? (
+              <div className="p-5 rounded-xl bg-blue-50 border border-blue-200 text-[#0D47A1] text-xs sm:text-sm font-bold flex items-center justify-center gap-2">
+                <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                <span>Đang tải danh sách học sinh...</span>
+              </div>
+            ) : activeValidStudents.length === 0 ? (
+              <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs sm:text-sm font-bold space-y-2">
+                <p>
+                  Hiện chưa có danh sách học sinh trong hệ thống. Vui lòng thêm học sinh ở Phân hệ Lớp học hoặc nhấn Tải lại.
+                </p>
+                {onRefreshStudents && (
+                  <button
+                    type="button"
+                    onClick={() => void onRefreshStudents()}
+                    className="px-3 py-1.5 rounded-lg bg-[#0D47A1] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Tải lại danh sách học sinh</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <select
+                  value={loginSelectedStudentId}
+                  onChange={(e) => {
+                    setLoginSelectedStudentId(e.target.value);
+                    setLoginError('');
+                  }}
+                  className="w-full px-3.5 py-3 bg-white border-2 border-[#168BFA] rounded-xl text-sm sm:text-base font-bold text-[#0D47A1]"
+                >
+                  <option value="">
+                    -- Chọn họ và tên học sinh ({filteredLoginStudents.length} học sinh) --
+                  </option>
+                  {filteredLoginStudents.map((st, idx) => (
+                    <option key={st.id} value={st.id}>
+                      {idx + 1}. {st.fullName} — {st.className} (Mã HS: {st.studentCode})
+                    </option>
+                  ))}
+                </select>
+
+                <div className="mt-2.5 border border-slate-200 rounded-xl overflow-hidden max-h-52 overflow-y-auto divide-y divide-slate-100">
+                  {filteredLoginStudents.length === 0 ? (
+                    <div className="p-4 text-center space-y-2">
+                      <p className="text-xs text-slate-500">Không tìm thấy học sinh phù hợp.</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginClassFilter('ALL');
+                          setLoginSearchQuery('');
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#0D47A1] text-white text-xs font-bold cursor-pointer"
+                      >
+                        Hiện tất cả {activeValidStudents.length} học sinh
+                      </button>
+                    </div>
+                  ) : (
+                    filteredLoginStudents.map((st, idx) => {
+                      const isSelected = st.id === loginSelectedStudentId;
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => {
+                            setLoginSelectedStudentId(st.id);
+                            setLoginError('');
+                          }}
+                          className={`w-full px-3.5 py-2.5 text-left text-xs sm:text-sm flex items-center justify-between cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#0D47A1] text-white font-bold'
+                              : 'hover:bg-blue-50 text-[#17365D]'
+                          }`}
+                        >
+                          <span className="truncate pr-2">
+                            {idx + 1}. <strong>{st.fullName}</strong>
+                          </span>
+                          <span className="shrink-0 text-[11px] sm:text-xs">
+                            {st.className} · {st.studentCode}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            )}
           </div>
 
           {previewChosenStudent && (

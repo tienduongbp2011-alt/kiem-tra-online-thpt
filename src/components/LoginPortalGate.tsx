@@ -13,6 +13,7 @@ import {
   BookOpen,
   PlayCircle,
   School,
+  RefreshCw,
 } from 'lucide-react';
 import { ClassRoom, Student } from '../types';
 import { SchoolBookTechLogo, TeacherAvatarSvg } from './BrandIllustrations';
@@ -21,13 +22,26 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface LoginPortalGateProps {
   classes: ClassRoom[];
   students: Student[];
+  isLoadingStudents?: boolean;
+  onRefreshStudents?: () => Promise<void> | void;
   onStudentLoginSuccess: (student: Student) => void;
   onTeacherLoginSuccess: () => void;
+}
+
+function normalizeClassKey(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^lớp\s+/i, '')
+    .replace(/\s*-\s*tin\s*học.*$/i, '')
+    .trim();
 }
 
 export const LoginPortalGate: React.FC<LoginPortalGateProps> = ({
   classes,
   students,
+  isLoadingStudents = false,
+  onRefreshStudents,
   onStudentLoginSuccess,
   onTeacherLoginSuccess,
 }) => {
@@ -58,34 +72,73 @@ export const LoginPortalGate: React.FC<LoginPortalGateProps> = ({
   const [showTeacherPass, setShowTeacherPass] = useState<boolean>(false);
   const [teacherError, setTeacherError] = useState<string>('');
 
-  // Extract distinct class options from both classes and students
+  // Exclude accidental Excel header-row imports and suspended accounts
+  const validStudents = useMemo(() => {
+    return students.filter((st) => {
+      if (st.accountStatus === 'suspended') return false;
+      const nameLow = String(st.fullName || '').trim().toLowerCase();
+      const codeLow = String(st.studentCode || '').trim().toLowerCase();
+      if (
+        (nameLow === 'họ và tên' || nameLow === 'hovaten') &&
+        (codeLow === 'mã học sinh' || codeLow === 'mahocsinh')
+      ) {
+        return false;
+      }
+      return Boolean(nameLow);
+    });
+  }, [students]);
+
+  // Extract distinct class options from active students (plus teacher-owned classes)
   const classOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const c of classes) {
-      const code = String(c.code || c.name || '').trim();
-      if (code) map.set(code.toLowerCase(), c.name || `Lớp ${code}`);
-    }
-    for (const s of students) {
+    const map = new Map<string, { label: string; count: number }>();
+
+    for (const s of validStudents) {
       const clsName = String(s.className || '').trim();
-      if (clsName) {
-        const key = clsName.toLowerCase().replace(/^lớp\s+/i, '').trim();
-        if (!map.has(key)) {
-          map.set(key, clsName.startsWith('Lớp') ? clsName : `Lớp ${clsName}`);
-        }
+      const key = normalizeClassKey(clsName);
+      if (!key) continue;
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const displayLabel = /^lớp\s+/i.test(clsName) ? clsName : `Lớp ${clsName}`;
+        map.set(key, { label: displayLabel, count: 1 });
       }
     }
-    return Array.from(map.entries()).map(([key, label]) => ({ key, label }));
-  }, [classes, students]);
+
+    for (const c of classes) {
+      const code = String(c.code || c.name || '').trim();
+      const key = normalizeClassKey(code);
+      if (!key) continue;
+      // Skip unrelated empty classes from shared DB tables
+      if (!map.has(key) && c.ownerId !== 'teacher_nguyen_tien_duong') {
+        continue;
+      }
+      if (!map.has(key)) {
+        const rawLabel = c.name || `Lớp ${code}`;
+        map.set(key, {
+          label: /^lớp\s+/i.test(rawLabel) ? rawLabel : `Lớp ${rawLabel}`,
+          count: 0,
+        });
+      }
+    }
+
+    return Array.from(map.entries())
+      .map(([key, info]) => ({ key, label: info.label, count: info.count }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'vi'));
+  }, [classes, validStudents]);
 
   // Filter students by selected class and search text
   const filteredStudents = useMemo(() => {
-    return students.filter((st) => {
-      if (st.accountStatus === 'suspended') return false;
-
+    return validStudents.filter((st) => {
       if (selectedClassFilter !== 'ALL') {
+        const stKey = normalizeClassKey(st.className || '');
         const stCls = String(st.className || '').toLowerCase();
         const stClsId = String(st.classId || '').toLowerCase();
-        if (!stCls.includes(selectedClassFilter) && !stClsId.includes(selectedClassFilter)) {
+        if (
+          stKey !== selectedClassFilter &&
+          !stCls.includes(selectedClassFilter) &&
+          !stClsId.includes(selectedClassFilter)
+        ) {
           return false;
         }
       }
@@ -100,11 +153,11 @@ export const LoginPortalGate: React.FC<LoginPortalGateProps> = ({
 
       return true;
     });
-  }, [students, selectedClassFilter, studentSearchText]);
+  }, [validStudents, selectedClassFilter, studentSearchText]);
 
   const selectedStudent = useMemo(() => {
-    return students.find((s) => s.id === selectedStudentId) || null;
-  }, [students, selectedStudentId]);
+    return validStudents.find((s) => s.id === selectedStudentId) || null;
+  }, [validStudents, selectedStudentId]);
 
   const handleStudentSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -205,7 +258,7 @@ export const LoginPortalGate: React.FC<LoginPortalGateProps> = ({
               <div>
                 <p className="font-bold text-white">Hệ thống Kiểm tra Trực tuyến</p>
                 <p className="text-blue-200 text-[11px]">
-                  {students.length} học sinh · {classes.length} lớp học
+                  {validStudents.length} học sinh · {classOptions.length} lớp học
                 </p>
               </div>
             </div>
@@ -321,10 +374,10 @@ export const LoginPortalGate: React.FC<LoginPortalGateProps> = ({
                       }}
                       className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold text-[#17365D]"
                     >
-                      <option value="ALL">Tất cả các lớp ({students.length} học sinh)</option>
+                      <option value="ALL">Tất cả các lớp ({validStudents.length} học sinh)</option>
                       {classOptions.map((cls) => (
                         <option key={cls.key} value={cls.key}>
-                          {cls.label}
+                          {cls.label} ({cls.count} HS)
                         </option>
                       ))}
                     </select>
@@ -349,13 +402,45 @@ export const LoginPortalGate: React.FC<LoginPortalGateProps> = ({
 
                 {/* Step 1: Select exact student from the list */}
                 <div>
-                  <label className="block text-sm font-bold text-[#0D47A1] mb-1.5">
-                    Bước 1: Chọn đúng Họ và tên Học sinh trong danh sách (*):
-                  </label>
-                  {students.length === 0 ? (
-                    <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs sm:text-sm font-bold">
-                      Hiện chưa có danh sách học sinh trong hệ thống. Vui lòng liên hệ Giáo viên để
-                      cập nhật danh sách lớp.
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label className="block text-sm font-bold text-[#0D47A1]">
+                      Bước 1: Chọn đúng Họ và tên Học sinh trong danh sách (*):
+                    </label>
+                    {onRefreshStudents && (
+                      <button
+                        type="button"
+                        onClick={() => void onRefreshStudents()}
+                        disabled={isLoadingStudents}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F4F8FC] hover:bg-blue-50 border border-slate-200 text-[11px] font-bold text-[#0D47A1] cursor-pointer shrink-0 disabled:opacity-60"
+                        title="Tải lại danh sách học sinh"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingStudents ? 'animate-spin' : ''}`} />
+                        <span>{isLoadingStudents ? 'Đang tải...' : 'Tải lại'}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {isLoadingStudents && validStudents.length === 0 ? (
+                    <div className="p-5 rounded-xl bg-blue-50 border border-blue-200 text-[#0D47A1] text-xs sm:text-sm font-bold flex items-center justify-center gap-2.5">
+                      <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                      <span>Đang tải danh sách học sinh từ hệ thống, vui lòng chờ giây lát...</span>
+                    </div>
+                  ) : validStudents.length === 0 ? (
+                    <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs sm:text-sm font-bold space-y-2.5">
+                      <p>
+                        Hiện chưa có danh sách học sinh trong hệ thống. Vui lòng nhấn Tải lại hoặc
+                        liên hệ Giáo viên để cập nhật danh sách lớp.
+                      </p>
+                      {onRefreshStudents && (
+                        <button
+                          type="button"
+                          onClick={() => void onRefreshStudents()}
+                          className="px-3.5 py-2 rounded-lg bg-[#0D47A1] hover:bg-[#168BFA] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Tải lại danh sách học sinh</span>
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <>
@@ -383,11 +468,23 @@ export const LoginPortalGate: React.FC<LoginPortalGateProps> = ({
                           <span>Hoặc chạm trực tiếp vào tên của em bên dưới:</span>
                           <span className="text-[#0D47A1]">{filteredStudents.length} HS</span>
                         </div>
-                        <div className="max-h-48 sm:max-h-44 overflow-y-auto divide-y divide-slate-100">
+                        <div className="max-h-52 sm:max-h-48 overflow-y-auto divide-y divide-slate-100">
                           {filteredStudents.length === 0 ? (
-                            <p className="p-4 text-xs sm:text-sm text-slate-500 text-center">
-                              Không tìm thấy học sinh phù hợp.
-                            </p>
+                            <div className="p-4 text-center space-y-2">
+                              <p className="text-xs sm:text-sm text-slate-500">
+                                Không tìm thấy học sinh phù hợp với lớp hoặc từ khóa đang lọc.
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedClassFilter('ALL');
+                                  setStudentSearchText('');
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-[#0D47A1] text-white text-xs font-bold cursor-pointer"
+                              >
+                                Hiện tất cả {validStudents.length} học sinh
+                              </button>
+                            </div>
                           ) : (
                             filteredStudents.map((st, index) => {
                               const isSelected = st.id === selectedStudentId;
@@ -407,7 +504,7 @@ export const LoginPortalGate: React.FC<LoginPortalGateProps> = ({
                                 >
                                   <div className="flex items-center gap-2 min-w-0">
                                     <span
-                                      className={`w-5 text-right tabular-nums shrink-0 ${
+                                      className={`w-6 text-right tabular-nums shrink-0 ${
                                         isSelected ? 'text-[#00C8FF]' : 'text-slate-400'
                                       }`}
                                     >

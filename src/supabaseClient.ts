@@ -488,18 +488,26 @@ export async function supabaseFetchAll<T>(tableName: SupabaseTableName): Promise
       if (!id || deletedSet.has(id)) {
         continue;
       }
-      // If table was explicitly cleared (e.g. Excel replace) and this remote row is older than clearedAtMs
-      // and not in our new localMap, skip it so stale remote rows never reappear
-      if (meta.clearedAtMs > 0 && !localMap[id]) {
+      // Only apply clearedAtMs filter during a short 30s grace window right after an explicit Clear All,
+      // with a 5s clock-skew tolerance so newly synced remote rows are never hidden.
+      const nowMs = Date.now();
+      if (meta.clearedAtMs > 0 && nowMs - meta.clearedAtMs < 30_000 && !localMap[id]) {
         const rowTimeStr = String(
           rawRow.updated_at || rec.updatedAt || rec.createdAt || ''
         );
         const rowTimeMs = rowTimeStr ? new Date(rowTimeStr).getTime() : 0;
-        if (!rowTimeMs || rowTimeMs < meta.clearedAtMs) {
+        if (!rowTimeMs || rowTimeMs < meta.clearedAtMs - 5_000) {
           continue;
         }
       }
       validRemoteRows.push(normalized);
+    }
+
+    if (meta.clearedAtMs > 0 && Date.now() - meta.clearedAtMs >= 30_000) {
+      writeTableMeta(tableName, {
+        deletedIds: meta.deletedIds,
+        clearedAtMs: 0,
+      });
     }
 
     if (validRemoteRows.length > 0) {
@@ -550,10 +558,11 @@ export async function supabaseUpsertDoc(
 ): Promise<void> {
   const cleaned = cleanJsonPayload(payload);
 
-  // Remove from deletedIds if re-inserting
+  // Remove from deletedIds and reset clearedAtMs so newly saved records are never masked
   const meta = readTableMeta(tableName);
-  if (meta.deletedIds.includes(docId)) {
+  if (meta.deletedIds.includes(docId) || meta.clearedAtMs > 0) {
     meta.deletedIds = meta.deletedIds.filter((id) => id !== docId);
+    meta.clearedAtMs = 0;
     writeTableMeta(tableName, meta);
   }
 
@@ -573,6 +582,43 @@ export async function supabaseUpsertDoc(
 
   if (error && !isIgnorableSchemaError(error)) {
     throw new Error(`[Supabase lưu ${tableName}/${docId}] ${error.message}`);
+  }
+}
+
+export async function supabaseUpsertBatch(
+  tableName: SupabaseTableName,
+  items: Array<{ id: string; payload: Record<string, unknown> }>
+): Promise<void> {
+  if (items.length === 0) return;
+
+  const idSet = new Set(items.map((it) => it.id));
+  const meta = readTableMeta(tableName);
+  meta.deletedIds = meta.deletedIds.filter((id) => !idSet.has(id));
+  meta.clearedAtMs = 0;
+  writeTableMeta(tableName, meta);
+
+  const localMap = readLocalTableMap(tableName);
+  const nowIso = new Date().toISOString();
+  const rowsToUpsert = items.map(({ id, payload }) => {
+    const cleaned = cleanJsonPayload(payload);
+    localMap[id] = { ...cleaned, id };
+    return {
+      id,
+      data: cleaned,
+      updated_at: nowIso,
+    };
+  });
+  writeLocalTableMap(tableName, localMap);
+
+  const chunkSize = 100;
+  for (let i = 0; i < rowsToUpsert.length; i += chunkSize) {
+    const chunk = rowsToUpsert.slice(i, i + chunkSize);
+    const { error } = await supabase
+      .from(tableName)
+      .upsert(chunk, { onConflict: 'id' });
+    if (error && !isIgnorableSchemaError(error)) {
+      throw new Error(`[Supabase lưu hàng loạt ${tableName}] ${error.message}`);
+    }
   }
 }
 
