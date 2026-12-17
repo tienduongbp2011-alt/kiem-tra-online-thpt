@@ -35,6 +35,9 @@ import {
   supabaseUpsertBatch,
   supabaseDeleteDoc,
   supabaseDeleteAll,
+  enqueuePendingSubmission,
+  getPendingSubmissionsQueue,
+  removePendingSubmission,
 } from './supabaseClient';
 import {
   Assignment,
@@ -149,9 +152,17 @@ export default function App() {
   const [appAlert, setAppAlert] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
   const isMutatingRef = useRef<boolean>(false);
   const hasStudentsRef = useRef<boolean>(false);
+  const roleViewModeRef = useRef<'teacher' | 'student'>(roleViewMode);
+  const cloudSubmissionsRef = useRef<Submission[]>(cloudSubmissions);
   useEffect(() => {
     hasStudentsRef.current = cloudStudents.length > 0;
   }, [cloudStudents.length]);
+  useEffect(() => {
+    roleViewModeRef.current = roleViewMode;
+  }, [roleViewMode]);
+  useEffect(() => {
+    cloudSubmissionsRef.current = cloudSubmissions;
+  }, [cloudSubmissions]);
 
   const refreshStudentsList = useCallback(async () => {
     setStudentsLoading(true);
@@ -371,6 +382,10 @@ export default function App() {
             if (payload.table === 'students' || payload.table === 'classes') {
               void refreshStudentsList();
             } else if (payload.table === 'submissions' || payload.table === 'assignments') {
+              // Trong chế độ học sinh đang thi, bỏ qua event submissions từ bạn cùng lớp để tránh nghẽn mạng hàng loạt
+              if (roleViewModeRef.current === 'student' && payload.table === 'submissions') {
+                return;
+              }
               void refreshLiveProgress();
             } else {
               void loadAllDataFromSupabase();
@@ -385,6 +400,42 @@ export default function App() {
       supabase.removeChannel(channel);
     };
   }, [loadAllDataFromSupabase, refreshStudentsList, refreshLiveProgress]);
+
+  const flushPendingSubmissions = useCallback(async () => {
+    const queue = getPendingSubmissionsQueue();
+    const entries = Object.entries(queue);
+    if (entries.length === 0) return;
+
+    for (const [docId, payload] of entries) {
+      try {
+        await supabaseUpsertDoc('submissions', docId, payload);
+        removePendingSubmission(docId);
+        const syncedRecord = payload as unknown as Submission;
+        setCloudSubmissions((prev) =>
+          prev.some((s) => s.id === docId)
+            ? prev.map((s) => (s.id === docId ? syncedRecord : s))
+            : [syncedRecord, ...prev]
+        );
+      } catch {
+        // Giữ lại trong hàng đợi để thử lại ở chu kỳ sau
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void flushPendingSubmissions();
+    const interval = setInterval(() => {
+      void flushPendingSubmissions();
+    }, 8000);
+    const onOnline = () => {
+      void flushPendingSubmissions();
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [flushPendingSubmissions]);
 
   const activeClasses = cloudClasses;
   const activeStudents = cloudStudents;
@@ -892,48 +943,95 @@ export default function App() {
     }
   };
 
-  const handleSaveOrSubmitAttempt = async (
-    subData: Omit<Submission, 'id' | 'createdAt' | 'updatedAt' | 'ownerId'>,
-    existingId?: string
-  ): Promise<string> => {
-    if (!ensureSupabaseReady()) return existingId || '';
-    const now = new Date().toISOString();
-    const id = existingId || `sub_${Date.now()}`;
-    const existing = cloudSubmissions.find((s) => s.id === id);
-    const record: Submission = {
-      ...subData,
-      id,
-      studentUid: existing?.studentUid || defaultOwnerId,
-      ownerId: existing?.ownerId || defaultOwnerId,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    };
+  const handleSaveOrSubmitAttempt = useCallback(
+    async (
+      subData: Omit<Submission, 'id' | 'createdAt' | 'updatedAt' | 'ownerId'>,
+      existingId?: string
+    ): Promise<string> => {
+      if (!ensureSupabaseReady()) return existingId || '';
+      const now = new Date().toISOString();
+      const id =
+        existingId ||
+        `sub_${Date.now()}_${subData.studentId}_${Math.random().toString(36).slice(2, 6)}`;
+      const existing = cloudSubmissionsRef.current.find((s) => s.id === id);
+      const record: Submission = {
+        ...subData,
+        id,
+        studentUid: existing?.studentUid || defaultOwnerId,
+        ownerId: existing?.ownerId || defaultOwnerId,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      };
 
-    try {
-      await supabaseUpsertDoc('submissions', id, record as unknown as Record<string, unknown>);
-      setCloudSubmissions((prev) =>
-        existing ? prev.map((s) => (s.id === id ? record : s)) : [record, ...prev]
-      );
-
-      if (
+      const isFinalSubmit =
         subData.status === 'Đã nộp' ||
         subData.status === 'Chờ chấm' ||
-        subData.status === 'Đã chấm'
-      ) {
-        await recordAudit(
-          `Học sinh nộp bài (${subData.status})`,
-          'Bài làm học sinh',
-          `${subData.studentName} - Điểm TN: ${subData.objectiveScore}`
+        subData.status === 'Đã chấm';
+
+      try {
+        await supabaseUpsertDoc('submissions', id, record as unknown as Record<string, unknown>);
+        removePendingSubmission(id);
+
+        // Nếu học sinh đã nộp bài xong, dọn các bản ghi 'Đang làm bài' thừa (nếu từng tạo do bấm nhiều lần)
+        const staleInProgressIds = isFinalSubmit
+          ? cloudSubmissionsRef.current
+              .filter(
+                (s) =>
+                  s.id !== id &&
+                  s.assignmentId === subData.assignmentId &&
+                  s.studentId === subData.studentId &&
+                  s.status === 'Đang làm bài'
+              )
+              .map((s) => s.id)
+          : [];
+
+        setCloudSubmissions((prev) => {
+          const withoutStale =
+            staleInProgressIds.length > 0
+              ? prev.filter((s) => !staleInProgressIds.includes(s.id))
+              : prev;
+          return withoutStale.some((s) => s.id === id)
+            ? withoutStale.map((s) => (s.id === id ? record : s))
+            : [record, ...withoutStale];
+        });
+
+        if (staleInProgressIds.length > 0) {
+          void Promise.all(
+            staleInProgressIds.map((staleId) => supabaseDeleteDoc('submissions', staleId))
+          ).catch(() => {});
+        }
+
+        if (isFinalSubmit) {
+          void recordAudit(
+            `Học sinh nộp bài (${subData.status})`,
+            'Bài làm học sinh',
+            `${subData.studentName} - Điểm TN: ${subData.objectiveScore}`
+          );
+        }
+        return id;
+      } catch (err) {
+        // Lưu ngay vào hàng đợi offline để tự đồng bộ lại khi mạng ổn định
+        enqueuePendingSubmission(id, record as unknown as Record<string, unknown>);
+        setCloudSubmissions((prev) =>
+          prev.some((s) => s.id === id)
+            ? prev.map((s) => (s.id === id ? record : s))
+            : [record, ...prev]
         );
+        const message = err instanceof Error ? err.message : String(err);
+        setAppAlert({
+          type: 'error',
+          text: isFinalSubmit
+            ? `Không thể gửi bài lên máy chủ (${message}). Bài làm đã được lưu trên thiết bị và sẽ tự động gửi lại.`
+            : message,
+        });
+        if (isFinalSubmit) {
+          throw err;
+        }
+        return id;
       }
-    } catch (err) {
-      setAppAlert({
-        type: 'error',
-        text: err instanceof Error ? err.message : String(err),
-      });
-    }
-    return id;
-  };
+    },
+    [recordAudit]
+  );
 
   const handleGradeOrAdjustSubmission = async (
     submission: Submission,

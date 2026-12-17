@@ -179,13 +179,14 @@ export const LiveExamMonitor: React.FC<LiveExamMonitorProps> = ({
               s.studentCode.toLowerCase() === st.studentCode.toLowerCase())
         )
         .sort((a, b) => {
-          // Prioritize active 'Đang làm bài', then latest attempt/updatedAt
-          const aActive = a.status === 'Đang làm bài' ? 1 : 0;
-          const bActive = b.status === 'Đang làm bài' ? 1 : 0;
-          if (aActive !== bActive) return bActive - aActive;
-          return (b.updatedAt || b.startedAt || '').localeCompare(
-            a.updatedAt || a.startedAt || ''
-          );
+          const timeA = a.updatedAt || a.submittedAt || a.startedAt || a.createdAt || '';
+          const timeB = b.updatedAt || b.submittedAt || b.startedAt || b.createdAt || '';
+          const cmp = timeB.localeCompare(timeA);
+          if (cmp !== 0) return cmp;
+          const aDone = ['Đã nộp', 'Chờ chấm', 'Đã chấm'].includes(a.status) ? 1 : 0;
+          const bDone = ['Đã nộp', 'Chờ chấm', 'Đã chấm'].includes(b.status) ? 1 : 0;
+          if (aDone !== bDone) return bDone - aDone;
+          return countAnsweredQuestions(b) - countAnsweredQuestions(a);
         });
 
       const latest = stSubs[0];

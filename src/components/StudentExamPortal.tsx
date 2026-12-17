@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Clock,
   CheckCircle2,
@@ -69,6 +69,7 @@ interface DraftSession {
   submissionId?: string;
   assignmentId: string;
   studentId: string;
+  attemptNumber?: number;
   startedAt: string;
   expiresAtMs: number;
   answersMap: Record<string, string>;
@@ -125,16 +126,55 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
   const [activeAssignment, setActiveAssignment] = useState<Assignment | null>(null);
   const [activeQuestions, setActiveQuestions] = useState<SanitizedQuestion[]>([]);
   const [activeSubmissionId, setActiveSubmissionId] = useState<string | undefined>(undefined);
+  const [currentAttemptNumber, setCurrentAttemptNumber] = useState<number>(1);
   const [startedAtIso, setStartedAtIso] = useState<string>('');
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
   const [currentQuestionIdx, setCurrentQuestionIdx] = useState<number>(0);
   const [answersMap, setAnswersMap] = useState<Record<string, string>>({});
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
+  const [isStartingExamId, setIsStartingExamId] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<
+    'idle' | 'syncing' | 'synced' | 'offline_queued'
+  >('idle');
   const [lastAutoSaveTime, setLastAutoSaveTime] = useState<string>('');
   const [portalMessage, setPortalMessage] = useState<{
     type: 'success' | 'error' | 'warning';
     text: string;
   } | null>(null);
+
+  const expiresAtMsRef = useRef<number>(0);
+  const hasAutoSubmittedRef = useRef<boolean>(false);
+  const isSubmittingRef = useRef<boolean>(false);
+  const answersMapRef = useRef<Record<string, string>>(answersMap);
+  const activeAssignmentRef = useRef<Assignment | null>(activeAssignment);
+  const currentStudentRef = useRef<Student | null>(currentStudent);
+  const activeSubmissionIdRef = useRef<string | undefined>(activeSubmissionId);
+  const startedAtIsoRef = useRef<string>(startedAtIso);
+  const attemptNumberRef = useRef<number>(currentAttemptNumber);
+  const onSaveOrSubmitAttemptRef = useRef(onSaveOrSubmitAttempt);
+
+  useEffect(() => {
+    answersMapRef.current = answersMap;
+  }, [answersMap]);
+  useEffect(() => {
+    activeAssignmentRef.current = activeAssignment;
+  }, [activeAssignment]);
+  useEffect(() => {
+    currentStudentRef.current = currentStudent;
+  }, [currentStudent]);
+  useEffect(() => {
+    activeSubmissionIdRef.current = activeSubmissionId;
+  }, [activeSubmissionId]);
+  useEffect(() => {
+    startedAtIsoRef.current = startedAtIso;
+  }, [startedAtIso]);
+  useEffect(() => {
+    attemptNumberRef.current = currentAttemptNumber;
+  }, [currentAttemptNumber]);
+  useEffect(() => {
+    onSaveOrSubmitAttemptRef.current = onSaveOrSubmitAttempt;
+  }, [onSaveOrSubmitAttempt]);
 
   useEffect(() => {
     if (activeStudentId) {
@@ -154,9 +194,9 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
     }
   }, [activeAssignment, assignments]);
 
-  // Restore any active draft session on mount or when student changes
+  // Restore active draft session ONLY when student is in lobby (never clobber an active exam when Realtime updates assignments)
   useEffect(() => {
-    if (!currentStudent) return;
+    if (!currentStudent || activeAssignment || isSubmittingRef.current) return;
     for (const asg of assignments) {
       const storageKey = `thpt_thanh_hoa_draft_${asg.id}_${currentStudent.id}`;
       const raw = localStorage.getItem(storageKey);
@@ -174,9 +214,12 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
                     asg.shuffleQuestions !== false,
                     asg.shuffleAnswers !== false
                   );
+            expiresAtMsRef.current = draft.expiresAtMs;
+            hasAutoSubmittedRef.current = false;
             setActiveAssignment(asg);
             setActiveQuestions(restoredQuestions);
             setActiveSubmissionId(draft.submissionId);
+            setCurrentAttemptNumber(draft.attemptNumber || 1);
             setStartedAtIso(draft.startedAt);
             setRemainingSeconds(leftSec);
             setAnswersMap(draft.answersMap || {});
@@ -193,79 +236,101 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
         }
       }
     }
-  }, [currentStudent, assignments]);
+  }, [currentStudent, assignments, activeAssignment]);
 
   const handleFinalSubmit = useCallback(
     async (isTimeoutAutoSubmit = false) => {
-      if (!activeAssignment || !currentStudent) return;
+      if (!activeAssignment || !currentStudent || isSubmittingRef.current) return;
+      isSubmittingRef.current = true;
+      setIsSubmitting(true);
 
-      const questions: SanitizedQuestion[] =
-        activeQuestions.length > 0
-          ? activeQuestions
-          : activeAssignment.questionsSnapshot || [];
-      const keyDoc = answerKeys.find((k) => k.examId === activeAssignment.examId);
-      const secretKeyMap = keyDoc?.answersMap || {};
+      try {
+        const questions: SanitizedQuestion[] =
+          activeQuestions.length > 0
+            ? activeQuestions
+            : activeAssignment.questionsSnapshot || [];
+        const keyDoc = answerKeys.find((k) => k.examId === activeAssignment.examId);
+        const secretKeyMap = keyDoc?.answersMap || {};
 
-      const { objectiveScore, hasEssay } = gradeObjectiveSubmission(
-        questions,
-        answersMap,
-        secretKeyMap
-      );
-
-      const previousAttempts = submissions.filter(
-        (s) =>
-          s.assignmentId === activeAssignment.id &&
-          s.studentId === currentStudent.id &&
-          s.id !== activeSubmissionId
-      ).length;
-
-      const nowIso = new Date().toISOString();
-      const status = hasEssay ? 'Chờ chấm' : 'Đã chấm';
-      const gradingStatus = hasEssay ? 'waiting_essay' : 'graded';
-
-      await onSaveOrSubmitAttempt(
-        {
-          assignmentId: activeAssignment.id,
-          examId: activeAssignment.examId,
-          examTitle: activeAssignment.examTitle,
-          studentId: currentStudent.id,
-          studentCode: currentStudent.studentCode,
-          studentName: currentStudent.fullName,
-          studentUid: currentStudent.studentUid || 'student',
-          classId: currentStudent.classId,
-          className: currentStudent.className,
-          grade: currentStudent.grade,
-          attemptNumber: previousAttempts + 1,
-          startedAt: startedAtIso || nowIso,
-          submittedAt: nowIso,
-          status,
-          gradingStatus,
+        const { objectiveScore, hasEssay } = gradeObjectiveSubmission(
+          questions,
           answersMap,
-          objectiveScore,
-          essayScore: 0,
-          totalScore: objectiveScore,
-          teacherFeedback: '',
-          gradeHistory: [],
-          isDemo: currentStudent.isDemo,
-        },
-        activeSubmissionId
-      );
+          secretKeyMap
+        );
 
-      const storageKey = `thpt_thanh_hoa_draft_${activeAssignment.id}_${currentStudent.id}`;
-      localStorage.removeItem(storageKey);
+        const previousAttempts = submissions.filter(
+          (s) =>
+            s.assignmentId === activeAssignment.id &&
+            s.studentId === currentStudent.id &&
+            s.id !== activeSubmissionId &&
+            ['Đã nộp', 'Chờ chấm', 'Đã chấm'].includes(s.status)
+        ).length;
 
-      setShowSubmitConfirm(false);
-      setActiveAssignment(null);
-      setActiveQuestions([]);
-      setActiveSubmissionId(undefined);
-      setPortalMessage({
-        type: 'success',
-        text: isTimeoutAutoSubmit
-          ? `Đã hết thời gian làm bài! Hệ thống đã tự động thu bài và chấm điểm trắc nghiệm: ${objectiveScore} điểm.`
-          : `Nộp bài thành công! Điểm trắc nghiệm tự động: ${objectiveScore} điểm.${
-              hasEssay ? ' Câu hỏi tự luận đã chuyển sang trạng thái Chờ giáo viên chấm.' : ''
-            }`,
-      });
+        const nowIso = new Date().toISOString();
+        const status = hasEssay ? 'Chờ chấm' : 'Đã chấm';
+        const gradingStatus = hasEssay ? 'waiting_essay' : 'graded';
+        const storageKey = `thpt_thanh_hoa_draft_${activeAssignment.id}_${currentStudent.id}`;
+
+        let savedToCloud = true;
+        try {
+          await onSaveOrSubmitAttempt(
+            {
+              assignmentId: activeAssignment.id,
+              examId: activeAssignment.examId,
+              examTitle: activeAssignment.examTitle,
+              studentId: currentStudent.id,
+              studentCode: currentStudent.studentCode,
+              studentName: currentStudent.fullName,
+              studentUid: currentStudent.studentUid || 'student',
+              classId: currentStudent.classId,
+              className: currentStudent.className,
+              grade: currentStudent.grade,
+              attemptNumber: Math.max(currentAttemptNumber, previousAttempts + 1),
+              startedAt: startedAtIso || nowIso,
+              submittedAt: nowIso,
+              status,
+              gradingStatus,
+              answersMap,
+              objectiveScore,
+              essayScore: 0,
+              totalScore: objectiveScore,
+              teacherFeedback: '',
+              gradeHistory: [],
+              isDemo: currentStudent.isDemo,
+            },
+            activeSubmissionId
+          );
+        } catch {
+          savedToCloud = false;
+        }
+
+        localStorage.removeItem(storageKey);
+        setShowSubmitConfirm(false);
+        setActiveAssignment(null);
+        setActiveQuestions([]);
+        setActiveSubmissionId(undefined);
+
+        if (savedToCloud) {
+          setCloudSyncStatus('synced');
+          setPortalMessage({
+            type: 'success',
+            text: isTimeoutAutoSubmit
+              ? `Đã hết thời gian làm bài! Hệ thống đã tự động thu bài và gửi lên cơ sở dữ liệu thành công. Điểm trắc nghiệm: ${objectiveScore} điểm.`
+              : `Nộp bài & gửi dữ liệu lên máy chủ thành công! Điểm trắc nghiệm tự động: ${objectiveScore} điểm.${
+                  hasEssay ? ' Câu hỏi tự luận đã chuyển sang trạng thái Chờ giáo viên chấm.' : ''
+                }`,
+          });
+        } else {
+          setCloudSyncStatus('offline_queued');
+          setPortalMessage({
+            type: 'warning',
+            text: `Mạng yếu nên chưa gửi được ngay về máy chủ! Bài làm (${objectiveScore} điểm) đã được lưu an toàn trên thiết bị và hệ thống đang tự động gửi lại mỗi 8 giây. Vui lòng giữ màn hình mở vài giây để hoàn tất đồng bộ.`,
+          });
+        }
+      } finally {
+        isSubmittingRef.current = false;
+        setIsSubmitting(false);
+      }
     },
     [
       activeAssignment,
@@ -275,47 +340,46 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
       answersMap,
       submissions,
       activeSubmissionId,
+      currentAttemptNumber,
       startedAtIso,
       onSaveOrSubmitAttempt,
     ]
   );
 
-  // Countdown timer effect
+  const handleFinalSubmitRef = useRef(handleFinalSubmit);
   useEffect(() => {
-    if (!activeAssignment || remainingSeconds <= 0) return;
+    handleFinalSubmitRef.current = handleFinalSubmit;
+  }, [handleFinalSubmit]);
+
+  // Wall-clock accurate countdown timer (never torn down every second by remainingSeconds/answersMap changes)
+  useEffect(() => {
+    if (!activeAssignment) return;
     const timer = setInterval(() => {
-      setRemainingSeconds((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          handleFinalSubmit(true);
-          return 0;
-        }
-        return prev - 1;
-      });
+      const targetMs = expiresAtMsRef.current;
+      if (!targetMs) return;
+      const left = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+      setRemainingSeconds(left);
+      if (left <= 0 && !hasAutoSubmittedRef.current) {
+        hasAutoSubmittedRef.current = true;
+        clearInterval(timer);
+        void handleFinalSubmitRef.current(true);
+      }
     }, 1000);
     return () => clearInterval(timer);
-  }, [activeAssignment, remainingSeconds, handleFinalSubmit]);
+  }, [activeAssignment?.id]);
 
   // Auto-save to localStorage whenever answersMap changes
   useEffect(() => {
     if (!activeAssignment || !currentStudent || remainingSeconds <= 0) return;
     const storageKey = `thpt_thanh_hoa_draft_${activeAssignment.id}_${currentStudent.id}`;
-    const existingRaw = localStorage.getItem(storageKey);
-    let expiresAtMs = Date.now() + remainingSeconds * 1000;
-    if (existingRaw) {
-      try {
-        const parsed = JSON.parse(existingRaw);
-        if (parsed.expiresAtMs) expiresAtMs = parsed.expiresAtMs;
-      } catch {
-        // ignore
-      }
-    }
+    const targetExpiresMs = expiresAtMsRef.current || Date.now() + remainingSeconds * 1000;
     const draft: DraftSession = {
       submissionId: activeSubmissionId,
       assignmentId: activeAssignment.id,
       studentId: currentStudent.id,
+      attemptNumber: currentAttemptNumber,
       startedAt: startedAtIso,
-      expiresAtMs,
+      expiresAtMs: targetExpiresMs,
       answersMap,
       shuffledQuestions: activeQuestions.length > 0 ? activeQuestions : undefined,
     };
@@ -327,58 +391,81 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
     activeQuestions,
     currentStudent,
     activeSubmissionId,
+    currentAttemptNumber,
     startedAtIso,
     remainingSeconds,
   ]);
 
-  // Debounced live progress sync to Supabase while student is taking an exam so teacher monitor stays real-time
-  useEffect(() => {
-    if (!activeAssignment || !currentStudent || !activeSubmissionId || remainingSeconds <= 0) {
-      return;
-    }
-    const answered = Object.values(answersMap).some((v) => String(v || '').trim() !== '');
-    if (!answered) return;
+  // Helper to push current in-progress answers to Supabase (uses refs so never stale or cancelled by timer ticks)
+  const syncLiveProgressToCloud = useCallback(async () => {
+    const asg = activeAssignmentRef.current;
+    const st = currentStudentRef.current;
+    if (!asg || !st || isSubmittingRef.current) return;
+    const currentAns = answersMapRef.current;
+    const hasAnyAnswer = Object.values(currentAns).some((v) => String(v || '').trim() !== '');
+    if (!hasAnyAnswer) return;
 
-    const timer = setTimeout(() => {
-      void onSaveOrSubmitAttempt(
+    setCloudSyncStatus('syncing');
+    try {
+      const savedId = await onSaveOrSubmitAttemptRef.current(
         {
-          assignmentId: activeAssignment.id,
-          examId: activeAssignment.examId,
-          examTitle: activeAssignment.examTitle,
-          studentId: currentStudent.id,
-          studentCode: currentStudent.studentCode,
-          studentName: currentStudent.fullName,
-          studentUid: currentStudent.studentUid || 'student',
-          classId: currentStudent.classId,
-          className: currentStudent.className,
-          grade: currentStudent.grade,
-          attemptNumber: 1,
-          startedAt: startedAtIso,
+          assignmentId: asg.id,
+          examId: asg.examId,
+          examTitle: asg.examTitle,
+          studentId: st.id,
+          studentCode: st.studentCode,
+          studentName: st.fullName,
+          studentUid: st.studentUid || 'student',
+          classId: st.classId,
+          className: st.className,
+          grade: st.grade,
+          attemptNumber: attemptNumberRef.current,
+          startedAt: startedAtIsoRef.current,
           status: 'Đang làm bài',
           gradingStatus: 'pending',
-          answersMap,
+          answersMap: currentAns,
           objectiveScore: 0,
           essayScore: 0,
           totalScore: 0,
-          isDemo: currentStudent.isDemo,
+          isDemo: st.isDemo,
         },
-        activeSubmissionId
+        activeSubmissionIdRef.current
       );
-    }, 2500);
+      if (savedId && !activeSubmissionIdRef.current) {
+        activeSubmissionIdRef.current = savedId;
+        setActiveSubmissionId(savedId);
+      }
+      setCloudSyncStatus('synced');
+      setLastAutoSaveTime(new Date().toLocaleTimeString('vi-VN'));
+    } catch {
+      setCloudSyncStatus('offline_queued');
+    }
+  }, []);
+
+  // Debounced live progress sync (1.2s after answering — NO remainingSeconds in deps so it always fires!)
+  useEffect(() => {
+    if (!activeAssignment || !currentStudent) return;
+    const hasAnyAnswer = Object.values(answersMap).some((v) => String(v || '').trim() !== '');
+    if (!hasAnyAnswer) return;
+
+    const timer = setTimeout(() => {
+      void syncLiveProgressToCloud();
+    }, 1200);
 
     return () => clearTimeout(timer);
-  }, [
-    answersMap,
-    activeAssignment,
-    currentStudent,
-    activeSubmissionId,
-    startedAtIso,
-    remainingSeconds,
-    onSaveOrSubmitAttempt,
-  ]);
+  }, [answersMap, activeAssignment?.id, currentStudent?.id, syncLiveProgressToCloud]);
+
+  // Guaranteed 10-second heartbeat sync while student is in exam so rapid clicking still updates teacher monitor
+  useEffect(() => {
+    if (!activeAssignment || !currentStudent) return;
+    const heartbeat = setInterval(() => {
+      void syncLiveProgressToCloud();
+    }, 10000);
+    return () => clearInterval(heartbeat);
+  }, [activeAssignment?.id, currentStudent?.id, syncLiveProgressToCloud]);
 
   const handleStartExam = async (asg: Assignment) => {
-    if (!currentStudent) return;
+    if (!currentStudent || isStartingExamId) return;
 
     // 1. Check class permission
     if (!doesAssignmentMatchStudent(asg, currentStudent)) {
@@ -415,93 +502,167 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
       return;
     }
 
-    const nowIso = new Date().toISOString();
-    const durationSec = (Number(asg.durationMinutes) || 45) * 60;
-
-    // Tự động đảo thứ tự câu hỏi và đảo thứ tự các đáp án cho lượt làm bài mới này
-    const shouldShuffleQ = asg.shuffleQuestions !== false;
-    const shouldShuffleA = asg.shuffleAnswers !== false;
-    const shuffledForAttempt = buildShuffledQuestionsForAttempt(
-      asg.questionsSnapshot || [],
-      shouldShuffleQ,
-      shouldShuffleA
-    );
-
-    // Record 'Đang làm bài' in database
-    const subId = await onSaveOrSubmitAttempt({
-      assignmentId: asg.id,
-      examId: asg.examId,
-      examTitle: asg.examTitle,
-      studentId: currentStudent.id,
-      studentCode: currentStudent.studentCode,
-      studentName: currentStudent.fullName,
-      studentUid: currentStudent.studentUid || 'student',
-      classId: currentStudent.classId,
-      className: currentStudent.className,
-      grade: currentStudent.grade,
-      attemptNumber: doneAttempts + 1,
-      startedAt: nowIso,
-      status: 'Đang làm bài',
-      gradingStatus: 'pending',
-      answersMap: {},
-      objectiveScore: 0,
-      essayScore: 0,
-      totalScore: 0,
-      isDemo: currentStudent.isDemo,
-    });
-
+    // 4. If an unexpired local draft already exists, restore it instead of spawning duplicate DB rows
     const storageKey = `thpt_thanh_hoa_draft_${asg.id}_${currentStudent.id}`;
-    const draft: DraftSession = {
-      submissionId: subId,
-      assignmentId: asg.id,
-      studentId: currentStudent.id,
-      startedAt: nowIso,
-      expiresAtMs: Date.now() + durationSec * 1000,
-      answersMap: {},
-      shuffledQuestions: shuffledForAttempt,
-    };
-    localStorage.setItem(storageKey, JSON.stringify(draft));
+    const existingDraftRaw = localStorage.getItem(storageKey);
+    if (existingDraftRaw) {
+      try {
+        const draft: DraftSession = JSON.parse(existingDraftRaw);
+        const leftSec = Math.floor((draft.expiresAtMs - Date.now()) / 1000);
+        if (leftSec > 0) {
+          const restoredQs =
+            draft.shuffledQuestions && draft.shuffledQuestions.length > 0
+              ? draft.shuffledQuestions
+              : buildShuffledQuestionsForAttempt(
+                  asg.questionsSnapshot || [],
+                  asg.shuffleQuestions !== false,
+                  asg.shuffleAnswers !== false
+                );
+          expiresAtMsRef.current = draft.expiresAtMs;
+          hasAutoSubmittedRef.current = false;
+          setActiveSubmissionId(draft.submissionId);
+          setCurrentAttemptNumber(draft.attemptNumber || doneAttempts + 1);
+          setActiveAssignment(asg);
+          setActiveQuestions(restoredQs);
+          setStartedAtIso(draft.startedAt);
+          setRemainingSeconds(leftSec);
+          setCurrentQuestionIdx(0);
+          setAnswersMap(draft.answersMap || {});
+          setPortalMessage(null);
+          return;
+        }
+      } catch {
+        localStorage.removeItem(storageKey);
+      }
+    }
 
-    setActiveSubmissionId(subId);
-    setActiveAssignment(asg);
-    setActiveQuestions(shuffledForAttempt);
-    setStartedAtIso(nowIso);
-    setRemainingSeconds(durationSec);
-    setCurrentQuestionIdx(0);
-    setAnswersMap({});
-    setPortalMessage(null);
+    setIsStartingExamId(asg.id);
+    try {
+      const nowIso = new Date().toISOString();
+      const durationSec = (Number(asg.durationMinutes) || 45) * 60;
+      const targetExpiresMs = Date.now() + durationSec * 1000;
+      const attemptNum = doneAttempts + 1;
+
+      // Tự động đảo thứ tự câu hỏi và đảo thứ tự các đáp án cho lượt làm bài mới này
+      const shouldShuffleQ = asg.shuffleQuestions !== false;
+      const shouldShuffleA = asg.shuffleAnswers !== false;
+      const shuffledForAttempt = buildShuffledQuestionsForAttempt(
+        asg.questionsSnapshot || [],
+        shouldShuffleQ,
+        shouldShuffleA
+      );
+
+      // Tận dụng lại bản ghi 'Đang làm bài' gần nhất nếu vừa tạo trước đó (tránh tạo thừa nhiều dòng)
+      const existingActiveSub = submissions
+        .filter(
+          (s) =>
+            s.assignmentId === asg.id &&
+            s.studentId === currentStudent.id &&
+            s.status === 'Đang làm bài'
+        )
+        .sort((a, b) =>
+          (b.updatedAt || b.startedAt || '').localeCompare(a.updatedAt || a.startedAt || '')
+        )[0];
+
+      // Record 'Đang làm bài' in database
+      const subId = await onSaveOrSubmitAttempt(
+        {
+          assignmentId: asg.id,
+          examId: asg.examId,
+          examTitle: asg.examTitle,
+          studentId: currentStudent.id,
+          studentCode: currentStudent.studentCode,
+          studentName: currentStudent.fullName,
+          studentUid: currentStudent.studentUid || 'student',
+          classId: currentStudent.classId,
+          className: currentStudent.className,
+          grade: currentStudent.grade,
+          attemptNumber: attemptNum,
+          startedAt: existingActiveSub?.startedAt || nowIso,
+          status: 'Đang làm bài',
+          gradingStatus: 'pending',
+          answersMap: existingActiveSub?.answersMap || {},
+          objectiveScore: 0,
+          essayScore: 0,
+          totalScore: 0,
+          isDemo: currentStudent.isDemo,
+        },
+        existingActiveSub?.id
+      );
+
+      const initialAnswers = existingActiveSub?.answersMap || {};
+      const draft: DraftSession = {
+        submissionId: subId,
+        assignmentId: asg.id,
+        studentId: currentStudent.id,
+        attemptNumber: attemptNum,
+        startedAt: existingActiveSub?.startedAt || nowIso,
+        expiresAtMs: targetExpiresMs,
+        answersMap: initialAnswers,
+        shuffledQuestions: shuffledForAttempt,
+      };
+      localStorage.setItem(storageKey, JSON.stringify(draft));
+
+      expiresAtMsRef.current = targetExpiresMs;
+      hasAutoSubmittedRef.current = false;
+      setActiveSubmissionId(subId);
+      setCurrentAttemptNumber(attemptNum);
+      setActiveAssignment(asg);
+      setActiveQuestions(shuffledForAttempt);
+      setStartedAtIso(existingActiveSub?.startedAt || nowIso);
+      setRemainingSeconds(durationSec);
+      setCurrentQuestionIdx(0);
+      setAnswersMap(initialAnswers);
+      setCloudSyncStatus('synced');
+      setPortalMessage(null);
+    } finally {
+      setIsStartingExamId(null);
+    }
   };
 
   const handleSaveCloudProgress = async () => {
     if (!activeAssignment || !currentStudent) return;
-    await onSaveOrSubmitAttempt(
-      {
-        assignmentId: activeAssignment.id,
-        examId: activeAssignment.examId,
-        examTitle: activeAssignment.examTitle,
-        studentId: currentStudent.id,
-        studentCode: currentStudent.studentCode,
-        studentName: currentStudent.fullName,
-        studentUid: currentStudent.studentUid || 'student',
-        classId: currentStudent.classId,
-        className: currentStudent.className,
-        grade: currentStudent.grade,
-        attemptNumber: 1,
-        startedAt: startedAtIso,
-        status: 'Đang làm bài',
-        gradingStatus: 'pending',
-        answersMap,
-        objectiveScore: 0,
-        essayScore: 0,
-        totalScore: 0,
-        isDemo: currentStudent.isDemo,
-      },
-      activeSubmissionId
-    );
-    setPortalMessage({
-      type: 'success',
-      text: `Đã đồng bộ câu trả lời lên cơ sở dữ liệu lúc ${new Date().toLocaleTimeString('vi-VN')}.`,
-    });
+    setCloudSyncStatus('syncing');
+    try {
+      const savedId = await onSaveOrSubmitAttempt(
+        {
+          assignmentId: activeAssignment.id,
+          examId: activeAssignment.examId,
+          examTitle: activeAssignment.examTitle,
+          studentId: currentStudent.id,
+          studentCode: currentStudent.studentCode,
+          studentName: currentStudent.fullName,
+          studentUid: currentStudent.studentUid || 'student',
+          classId: currentStudent.classId,
+          className: currentStudent.className,
+          grade: currentStudent.grade,
+          attemptNumber: currentAttemptNumber,
+          startedAt: startedAtIso,
+          status: 'Đang làm bài',
+          gradingStatus: 'pending',
+          answersMap,
+          objectiveScore: 0,
+          essayScore: 0,
+          totalScore: 0,
+          isDemo: currentStudent.isDemo,
+        },
+        activeSubmissionId
+      );
+      if (savedId && !activeSubmissionId) {
+        setActiveSubmissionId(savedId);
+      }
+      setCloudSyncStatus('synced');
+      setPortalMessage({
+        type: 'success',
+        text: `Đã đồng bộ câu trả lời lên cơ sở dữ liệu lúc ${new Date().toLocaleTimeString('vi-VN')}.`,
+      });
+    } catch {
+      setCloudSyncStatus('offline_queued');
+      setPortalMessage({
+        type: 'warning',
+        text: 'Mạng không ổn định: bài làm đã lưu tạm trên thiết bị và sẽ tự đồng bộ lên máy chủ.',
+      });
+    }
   };
 
   const formatTimer = (sec: number) => {
@@ -895,7 +1056,24 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
                     ← Câu trước
                   </button>
                   <span className="text-[11px] sm:text-xs text-slate-500 text-center">
-                    Tự động lưu: {lastAutoSaveTime || 'Vừa xong'}
+                    Tự động lưu: {lastAutoSaveTime || 'Vừa xong'} ·{' '}
+                    <span
+                      className={
+                        cloudSyncStatus === 'synced'
+                          ? 'text-emerald-700 font-bold'
+                          : cloudSyncStatus === 'offline_queued'
+                          ? 'text-amber-700 font-bold'
+                          : 'text-blue-700 font-semibold'
+                      }
+                    >
+                      {cloudSyncStatus === 'syncing'
+                        ? 'Đang gửi...'
+                        : cloudSyncStatus === 'synced'
+                        ? 'Đã đồng bộ máy chủ'
+                        : cloudSyncStatus === 'offline_queued'
+                        ? 'Đã lưu máy (chờ mạng)'
+                        : 'Sẵn sàng'}
+                    </span>
                   </span>
                   <button
                     type="button"
@@ -1005,16 +1183,20 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
               )}
               <div className="flex justify-end gap-2">
                 <button
+                  type="button"
+                  disabled={isSubmitting}
                   onClick={() => setShowSubmitConfirm(false)}
-                  className="px-4 py-2.5 border border-slate-300 rounded-lg text-xs font-bold cursor-pointer"
+                  className="px-4 py-2.5 border border-slate-300 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
                 >
                   Quay lại làm tiếp
                 </button>
                 <button
+                  type="button"
+                  disabled={isSubmitting}
                   onClick={() => handleFinalSubmit(false)}
-                  className="px-4 py-2.5 bg-[#FF8A00] text-white rounded-lg text-xs font-bold cursor-pointer"
+                  className="px-4 py-2.5 bg-[#FF8A00] hover:bg-[#e67c00] disabled:opacity-60 text-white rounded-lg text-xs font-bold cursor-pointer"
                 >
-                  Xác nhận Nộp bài ngay
+                  {isSubmitting ? 'Đang gửi bài về máy chủ...' : 'Xác nhận Nộp bài ngay'}
                 </button>
               </div>
             </div>
@@ -1455,11 +1637,15 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
                   </div>
                   <div className="pt-2 border-t border-slate-200 flex justify-end">
                     <button
+                      type="button"
+                      disabled={isStartingExamId === asg.id}
                       onClick={() => handleStartExam(asg)}
-                      className="w-full sm:w-auto justify-center px-5 py-3 sm:py-2.5 bg-[#0D47A1] hover:bg-[#168BFA] text-white rounded-xl text-sm font-bold flex items-center gap-2 cursor-pointer shadow-xs"
+                      className="w-full sm:w-auto justify-center px-5 py-3 sm:py-2.5 bg-[#0D47A1] hover:bg-[#168BFA] disabled:opacity-60 text-white rounded-xl text-sm font-bold flex items-center gap-2 cursor-pointer shadow-xs"
                     >
                       <Play className="w-4 h-4" />
-                      <span>Bắt đầu vào làm bài</span>
+                      <span>
+                        {isStartingExamId === asg.id ? 'Đang mở phòng thi...' : 'Bắt đầu vào làm bài'}
+                      </span>
                     </button>
                   </div>
                 </div>

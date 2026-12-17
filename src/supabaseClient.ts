@@ -469,16 +469,27 @@ export async function supabaseFetchAll<T>(tableName: SupabaseTableName): Promise
   const localValues = Object.values(localMap);
 
   try {
-    const { data, error } = await supabase.from(tableName).select('*');
+    const pageSize = 1000;
+    const allRemoteRows: Record<string, unknown>[] = [];
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await supabase
+        .from(tableName)
+        .select('*')
+        .range(from, from + pageSize - 1);
 
-    if (error) {
-      if (isIgnorableSchemaError(error)) {
-        return localValues.map((row) => normalizeRowForTable<T>(tableName, row));
+      if (error) {
+        if (isIgnorableSchemaError(error)) {
+          return localValues.map((row) => normalizeRowForTable<T>(tableName, row));
+        }
+        throw new Error(`[Supabase ${tableName}] ${error.message}`);
       }
-      throw new Error(`[Supabase ${tableName}] ${error.message}`);
+
+      const batch = (data || []) as Record<string, unknown>[];
+      allRemoteRows.push(...batch);
+      if (batch.length < pageSize) break;
     }
 
-    const rawRemoteRows = (data || []) as Record<string, unknown>[];
+    const rawRemoteRows = allRemoteRows;
     const validRemoteRows: T[] = [];
 
     for (const rawRow of rawRemoteRows) {
@@ -571,17 +582,69 @@ export async function supabaseUpsertDoc(
   localMap[docId] = { ...cleaned, id: docId };
   writeLocalTableMap(tableName, localMap);
 
-  const { error } = await supabase.from(tableName).upsert(
-    {
-      id: docId,
-      data: cleaned,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
+  const maxAttempts = 3;
+  let lastErrorMsg = '';
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { error } = await supabase.from(tableName).upsert(
+        {
+          id: docId,
+          data: cleaned,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
 
-  if (error && !isIgnorableSchemaError(error)) {
-    throw new Error(`[Supabase lưu ${tableName}/${docId}] ${error.message}`);
+      if (!error || isIgnorableSchemaError(error)) {
+        return;
+      }
+      lastErrorMsg = error.message || 'Lỗi không xác định từ Supabase';
+    } catch (err) {
+      lastErrorMsg = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, attempt * 450));
+    }
+  }
+
+  throw new Error(`[Supabase lưu ${tableName}/${docId}] ${lastErrorMsg}`);
+}
+
+const PENDING_SUBMISSIONS_QUEUE_KEY = 'thpt_thanh_hoa_pending_submissions_v1';
+
+export function getPendingSubmissionsQueue(): Record<string, Record<string, unknown>> {
+  try {
+    const raw = localStorage.getItem(PENDING_SUBMISSIONS_QUEUE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, Record<string, unknown>>;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+export function enqueuePendingSubmission(id: string, payload: Record<string, unknown>): void {
+  try {
+    const queue = getPendingSubmissionsQueue();
+    queue[id] = cleanJsonPayload({ ...payload, id });
+    localStorage.setItem(PENDING_SUBMISSIONS_QUEUE_KEY, JSON.stringify(queue));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function removePendingSubmission(id: string): void {
+  try {
+    const queue = getPendingSubmissionsQueue();
+    if (queue[id] !== undefined) {
+      delete queue[id];
+      localStorage.setItem(PENDING_SUBMISSIONS_QUEUE_KEY, JSON.stringify(queue));
+    }
+  } catch {
+    // Ignore storage errors
   }
 }
 
